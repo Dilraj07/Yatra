@@ -16,6 +16,7 @@ from app.repositories import (
     chat_task_repo,
     inventory_repo,
     itinerary_repo,
+    trip_repo,
     voting_repo,
 )
 from app.services import ai_planner, chat_permission_service
@@ -113,18 +114,15 @@ def _match_leg(text: str, legs: list[dict[str, Any]]) -> Optional[dict[str, Any]
 
 def _match_hold(text: str, holds: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
     active = [h for h in holds if h.get("state") == "HELD"]
-    lower = text.lower()
-    m = re.search(r"#(\d+)|\bhold\s+(\d+)\b", lower)
-    if m:
-        hid = int(m.group(1) or m.group(2))
-        found = next((h for h in active if int(h["hold_id"]) == hid), None)
-        if not found:
-            all_active = [h for h in inventory_repo.list_holds(limit=100) if h.get("state") == "HELD"]
-            found = next((h for h in all_active if int(h["hold_id"]) == hid), None)
-        if found:
-            return found
     if not active:
         return None
+    lower = text.lower()
+    m = re.search(r"#?(\d+)", lower)
+    if m:
+        hid = int(m.group(1))
+        found = next((h for h in active if int(h["hold_id"]) == hid), None)
+        if found:
+            return found
     for h in active:
         poi_l = str(h.get("poi_name") or "").lower()
         if any(w in lower for w in poi_l.split() if len(w) >= 4):
@@ -139,7 +137,7 @@ def _detect_plan_intent_local(
     explicit_invoke: bool,
 ) -> Optional[dict[str, Any]]:
     lower = text.lower().strip()
-    has_plan_trigger = explicit_invoke or any(
+    has_plan_trigger = explicit_invoke or ai_planner.parse_prompt_date(text) is not None or any(
         k in lower
         for k in (
             "full trip",
@@ -147,7 +145,12 @@ def _detect_plan_intent_local(
             "itinerary",
             "draft a plan",
             "plan a ",
+            "plan to ",
+            "trip to ",
             "plan our ",
+            "make a plan",
+            "make plan",
+            "plan cost",
             "add spot",
             "add place",
             "add to plan",
@@ -193,8 +196,24 @@ def _detect_plan_intent_local(
     if re.search(r"\b(?:reject|decline)\b.*\bplan\b", lower) or lower in ("reject", "i reject"):
         return {"intent": "CAST_VOTE", "choice": "REJECT"}
 
-    # 2. Full trip plan generation or transport change ("by plane", "by car", "switch to flight")
-    if any(k in lower for k in ("full trip", "full plan", "plan a ", "plan our ", "draft plan", "generate plan", "create itinerary", "make a plan")):
+    # 2. Full trip plan generation or transport change ("by plane", "via plane", "switch to flight")
+    if any(
+        k in lower
+        for k in (
+            "full trip",
+            "full plan",
+            "plan a ",
+            "plan to ",
+            "trip to ",
+            "plan our ",
+            "draft plan",
+            "draft a plan",
+            "generate plan",
+            "create itinerary",
+            "make a plan",
+            "make plan",
+        )
+    ):
         return {"intent": "DRAFT_FULL_PLAN", "prompt": text}
 
     t_mode_match = None
@@ -209,6 +228,21 @@ def _detect_plan_intent_local(
 
     if t_mode_match and any(k in lower for k in ("by ", "via ", "switch", "change", "use ", "instead", "make it", "prefer", "travel")):
         return {"intent": "CHANGE_TRANSPORT", "transport_mode": t_mode_match}
+
+    parsed_date = ai_planner.parse_prompt_date(text)
+    parsed_budget = ai_planner.parse_prompt_budget(text)
+    if (parsed_date is not None or (parsed_budget is not None and any(k in lower for k in ("budget", "ceiling", "under", "limit", "inr", "rs", "₹")))) and not any(
+        k in lower for k in ("plan status", "plan cost", "status", "readiness")
+    ):
+        if active_itin:
+            return {
+                "intent": "UPDATE_PLAN_DETAILS",
+                "parsed_date": parsed_date,
+                "parsed_budget": parsed_budget,
+                "transport_mode": t_mode_match,
+                "prompt": text,
+            }
+        return {"intent": "DRAFT_FULL_PLAN", "prompt": text}
 
     # 3. Release ticket hold
     if any(k in lower for k in ("release ticket", "cancel ticket", "release hold", "cancel hold")):
@@ -241,7 +275,7 @@ def _detect_plan_intent_local(
         return {"intent": "RESCHEDULE_SPOT", "leg": leg}
 
     # 8. Plan status / readiness check
-    if any(k in lower for k in ("plan status", "status", "readiness", "summary", "check plan", "next step", "what's left", "whats left", "missing")):
+    if any(k in lower for k in ("plan status", "plan cost", "status", "readiness", "summary", "check plan", "next step", "what's left", "whats left", "missing")):
         return {"intent": "PLAN_STATUS"}
 
     return None
@@ -326,20 +360,26 @@ def _detect_plan_intent_llm(
 def _build_compact_plan_status_reply(snapshot: dict[str, Any]) -> str:
     r = snapshot.get("readiness") or {}
     itin = snapshot.get("active_itinerary")
+    budget_ceil = snapshot.get("group_budget_ceiling")
+    budget_note = f" | Budget: INR {float(budget_ceil):,.0f}" if budget_ceil else ""
     if not itin:
         return (
             "**Plan Status · Not Started**\n"
-            "- Legs: 0 scheduled\n"
-            "- Next: Ask `@copilot plan a trip` (train, car, bus, or flight)"
+            f"- Legs: 0 scheduled{budget_note}\n"
+            "- Next: Ask `@copilot make a plan to <city>` (train, car, bus, or flight)"
         )
     legs = itin.get("legs") or []
     spots_line = ", ".join(f"{l['kind']}: {l['title'][:28]}" for l in legs[:3])
     if len(legs) > 3:
         spots_line += f" +{len(legs) - 3} more"
+    total_cost = float(r.get("total_cost_inr") or 0)
+    within = ""
+    if budget_ceil:
+        within = " (Within Budget)" if total_cost <= float(budget_ceil) else " (Over Budget)"
     return (
         f"**Plan v{itin.get('version', 1)} · {itin.get('status', 'DRAFT')}**\n"
         f"- Spots ({len(legs)}): {spots_line or 'None'}\n"
-        f"- Tickets Held: {r.get('active_holds_count', 0)} | Est. Total: INR {r.get('total_cost_inr', 0):,.0f}\n"
+        f"- Tickets Held: {r.get('active_holds_count', 0)} | Est. Total: INR {total_cost:,.0f}{budget_note}{within}\n"
         f"- Acceptance: {r.get('approve_count', 0)}/{r.get('member_count', 0)} members | Next: {r.get('next_step')}"
     )
 
@@ -368,15 +408,22 @@ def _post_agent_message(
 
 def _is_plan_followup(conversation_id: int, message: dict[str, Any], viewer_user_id: int) -> bool:
     """True when the user replied to a Copilot plan message or sent an immediate transport/plan follow-up."""
-    lower = (message.get("body") or "").lower().strip()
-    if len(lower.split()) > 12:
+    body = message.get("body") or ""
+    lower = body.lower().strip()
+    if len(lower.split()) > 14:
         return False
     is_followup_phrase = any(
         k in lower
-        for k in ("by plane", "by flight", "by car", "by cab", "by train", "by bus", "switch to ", "make it ", "change to ")
-    )
+        for k in (
+            "by plane", "via plane", "by flight", "via flight",
+            "by car", "via car", "by cab", "via cab",
+            "by train", "via train", "by bus", "via bus",
+            "switch to ", "make it ", "change to ",
+        )
+    ) or ai_planner.parse_prompt_date(body) is not None
     if not is_followup_phrase:
         return False
+    recent = chat_repo.list_messages(conversation_id, viewer_user_id, limit=6)
     recent = chat_repo.get_recent_messages(conversation_id, limit=8)
     prev_msgs = [m for m in recent if int(m["message_id"]) < int(message["message_id"])]
     if not prev_msgs:
@@ -391,6 +438,19 @@ def _is_plan_followup(conversation_id: int, message: dict[str, Any], viewer_user
     return False
 
 
+def _merge_recent_plan_prompt(conv_id: int, text: str) -> str:
+    """Combines recent user context (destination/transport) when a follow-up gives only budget/date."""
+    if ai_planner.extract_destination(text, fallback="") != "":
+        return text
+    recent = chat_repo.get_recent_messages(conv_id, limit=8)
+    user_bits = [
+        m.get("body") or ""
+        for m in recent
+        if m.get("sender_type") == "USER"
+    ]
+    return " | ".join([*user_bits[-3:], text])
+
+
 def handle_plan_message(
     *,
     conversation: dict[str, Any],
@@ -401,21 +461,36 @@ def handle_plan_message(
 ) -> Optional[dict[str, Any]]:
     """
     Intercepts trip-plan-oriented messages (spots, tickets, acceptance, full plans).
+    Automatically links +New GROUP chats to a Trip when a planning intent is detected.
     Returns None if the message is general chat or a standard human task assignment.
     """
-    trip_id = conversation.get("trip_id")
-    if not trip_id:
+    if conversation.get("kind") == "DIRECT":
         return None
     conv_id = int(conversation["conversation_id"])
     if not explicit_invoke and not _is_plan_followup(conv_id, message, sender_user_id):
         return None
-    trip_id = int(trip_id)
-    text = message.get("body") or ""
-    mode = conversation.get("agent_mode", "ACTIVE")
 
+    text = message.get("body") or ""
     # Let normal human task assignments ("Assign X to Arya tomorrow") stay on chat_task flow
     if re.search(r"\b(?:assign(?:ed)?\s+to|responsible\s+for|owner\s+for)\b", text.lower()):
         return None
+
+    trip_id = conversation.get("trip_id")
+    events: list[tuple[str, dict[str, Any]]] = []
+    if not trip_id:
+        probe = _detect_plan_intent_local(
+            text=text,
+            snapshot={"active_itinerary": None, "member_count": 1},
+            explicit_invoke=explicit_invoke,
+        )
+        if not probe:
+            return None
+        trip_id = trip_repo.ensure_trip_for_conversation(conversation, sender_user_id)
+        conversation["trip_id"] = trip_id
+        events.append(("conversation_updated", {"conversation_id": conv_id, "trip_id": trip_id}))
+
+    trip_id = int(trip_id)
+    mode = conversation.get("agent_mode", "ACTIVE")
 
     snapshot = itinerary_repo.get_trip_plan_snapshot(trip_id)
     # Treat direct follow-up ("by plane") as explicit plan context for local detector
@@ -432,23 +507,26 @@ def handle_plan_message(
     intent_name = intent_data["intent"]
     active_itin = snapshot.get("active_itinerary")
     member_count = max(1, int(snapshot.get("member_count") or 1))
-    events: list[tuple[str, dict[str, Any]]] = []
 
     # 1) Non-destructive: Draft Full Plan
     if intent_name == "DRAFT_FULL_PLAN":
+        combined_prompt = _merge_recent_plan_prompt(conv_id, intent_data.get("prompt") or text)
         draft_res = ai_planner.draft_itinerary_with_self_correction(
             trip_id=trip_id,
             user_id=sender_user_id,
-            prompt=intent_data.get("prompt") or text,
+            prompt=combined_prompt,
         )
         itin = draft_res["itinerary"]
         legs = draft_res.get("legs") or itin.get("legs") or []
+        refreshed = itinerary_repo.get_trip_plan_snapshot(trip_id)
+        budget_ceil = refreshed.get("group_budget_ceiling")
         total_cost = sum(float(l.get("est_cost_inr") or 0) for l in legs)
         leg_lines = "\n".join(f"- {l['kind']}: {l['title']} (INR {float(l.get('est_cost_inr') or 0):,.0f})" for l in legs[:4])
+        budget_part = f" | Budget: INR {float(budget_ceil):,.0f}" if budget_ceil else ""
         reply = (
-            f"**Plan v{itin['version']} Drafted**\n"
+            f"**Plan v{itin['version']} Drafted · {itin.get('summary') or 'Trip Plan'}**\n"
             f"{leg_lines}\n"
-            f"- Total Est: INR {total_cost:,.0f} ({member_count} members) | Next: Send for approval"
+            f"- Total Est: INR {total_cost:,.0f} ({member_count} members{budget_part}) | Next: Send for approval"
         )
         audit = chat_task_repo.create_agent_audit(
             conversation_id=conv_id,
@@ -473,6 +551,49 @@ def handle_plan_message(
             viewer_user_id=sender_user_id,
         )
         events.append(("itinerary_updated", {"conversation_id": conv_id, "trip_id": trip_id, "itinerary_id": itin["itinerary_id"]}))
+        return {"agent_message": agent_msg, "proposed_task": None, "plan_action": None, "audit": audit, "events": events}
+
+    # 1b) Update Dates / Budget on active trip & plan
+    if intent_name == "UPDATE_PLAN_DETAILS":
+        p_date = intent_data.get("parsed_date")
+        p_budget = intent_data.get("parsed_budget")
+        trip_repo.update_trip_preferences(
+            trip_id,
+            start_date=p_date.date() if p_date else None,
+            budget_ceiling=(round(float(p_budget) / max(1, member_count), 2) if p_budget else None),
+        )
+        refreshed = itinerary_repo.get_trip_plan_snapshot(trip_id)
+        ref_itin = refreshed.get("active_itinerary") or active_itin
+        total_cost = float((refreshed.get("readiness") or {}).get("total_cost_inr") or 0)
+        budget_ceil = refreshed.get("group_budget_ceiling")
+        lines = []
+        if p_date:
+            lines.append(f"- Travel Window: {p_date.strftime('%d %b %Y')} (4-day window updated)")
+        if budget_ceil:
+            status_lbl = "Within Budget" if total_cost <= float(budget_ceil) else "Over Budget"
+            lines.append(f"- Plan Cost: INR {total_cost:,.0f} vs Budget INR {float(budget_ceil):,.0f} ({status_lbl})")
+        else:
+            lines.append(f"- Plan Cost: INR {total_cost:,.0f} ({member_count} members)")
+        lines.append(f"- Next: {(refreshed.get('readiness') or {}).get('next_step', 'Send for approval')}")
+        reply = f"**Plan v{ref_itin['version']} Preferences Updated**\n" + "\n".join(lines)
+        audit = chat_task_repo.create_agent_audit(
+            conversation_id=conv_id,
+            trigger_message_id=int(message["message_id"]),
+            agent_mode=mode,
+            classification="PLAN_DRAFT",
+            summary="Updated trip dates and/or budget ceiling.",
+            action_taken="PLAN_PREFERENCES_UPDATED",
+            authorized_by_user_id=sender_user_id,
+        )
+        agent_msg = _post_agent_message(
+            conversation_id=conv_id,
+            body=reply,
+            message_type="PLAN_SUMMARY",
+            reply_to_message_id=int(message["message_id"]),
+            agent_metadata={"classification": "PLAN_STATUS", "trip_id": trip_id, "itinerary_id": int(ref_itin["itinerary_id"]) if ref_itin else None},
+            viewer_user_id=sender_user_id,
+        )
+        events.append(("itinerary_updated", {"conversation_id": conv_id, "trip_id": trip_id, "itinerary_id": int(ref_itin["itinerary_id"]) if ref_itin else None}))
         return {"agent_message": agent_msg, "proposed_task": None, "plan_action": None, "audit": audit, "events": events}
 
     # 2) Change transport mode (updates DRAFT immediately, or proposes confirmation if PROPOSED/APPROVED)

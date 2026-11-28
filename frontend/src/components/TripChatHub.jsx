@@ -396,6 +396,10 @@ export default function TripChatHub({
                 setConvDetail(d.conversation);
                 setMyMembership(d.my_membership);
                 setMembers(d.members || []);
+                if (d.conversation?.trip_id) {
+                  chatApi.getTripPlanSnapshot(d.conversation.trip_id).then(setPlanSnapshot).catch(() => {});
+                  onRefreshRef.current?.(d.conversation.trip_id);
+                }
               })
               .catch(() => {});
           }
@@ -516,9 +520,15 @@ export default function TripChatHub({
     if (res.plan_action) {
       chatApi.listPlanActions(activeConvId).then((r) => setPlanActions(r.plan_actions || [])).catch(() => {});
     }
-    if (convDetail?.trip_id) {
-      chatApi.getTripPlanSnapshot(convDetail.trip_id).then(setPlanSnapshot).catch(() => {});
-      onRefresh?.(convDetail.trip_id);
+    const resolvedTripId = Number(
+      convDetail?.trip_id || res.agent_message?.agent_metadata_json?.trip_id || 0
+    );
+    if (resolvedTripId) {
+      if (!convDetail?.trip_id) {
+        chatApi.getConversation(activeConvId).then((d) => setConvDetail(d.conversation)).catch(() => {});
+      }
+      chatApi.getTripPlanSnapshot(resolvedTripId).then(setPlanSnapshot).catch(() => {});
+      onRefresh?.(resolvedTripId);
     }
     chatApi.listConversations().then((r) => setConversations(r.conversations || [])).catch(() => {});
   }

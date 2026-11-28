@@ -1,5 +1,5 @@
 import json
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 from app.core.db import get_pg_conn
@@ -185,3 +185,78 @@ def add_constraint(trip_id: int, user_id: int, kind: str, value: dict[str, Any],
             row = cur.fetchone()
             conn.commit()
             return row
+
+
+def ensure_trip_for_conversation(conversation: dict[str, Any], actor_user_id: int) -> int:
+    """Lazily creates and links a PostgreSQL trip for a GROUP chat conversation that lacks trip_id."""
+    if conversation.get("trip_id"):
+        return int(conversation["trip_id"])
+    conv_id = int(conversation["conversation_id"])
+    start = date.today() + timedelta(days=14)
+    end = start + timedelta(days=3)
+    with get_pg_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT trip_id, title, created_by FROM chat_conversation WHERE conversation_id = %s FOR UPDATE",
+                (conv_id,),
+            )
+            conv_row = cur.fetchone()
+            if not conv_row:
+                raise ValueError(f"Conversation {conv_id} not found")
+            if conv_row.get("trip_id"):
+                return int(conv_row["trip_id"])
+
+            cur.execute(
+                "SELECT user_id, role FROM chat_member WHERE conversation_id = %s "
+                "ORDER BY CASE WHEN role = 'OWNER' THEN 0 ELSE 1 END, user_id ASC",
+                (conv_id,),
+            )
+            chat_members = cur.fetchall()
+            organizer_id = (
+                int(chat_members[0]["user_id"])
+                if chat_members
+                else int(conv_row.get("created_by") or actor_user_id)
+            )
+            cur.execute(
+                "INSERT INTO trip (organizer_id, title, travel_window, quorum_pct, status) "
+                "VALUES (%s, %s, daterange(%s, %s, '[]'), 60, 'PROPOSED') RETURNING trip_id",
+                (organizer_id, conv_row["title"] or "Group Trip", start, end),
+            )
+            trip_id = int(cur.fetchone()["trip_id"])
+            for cm in chat_members:
+                uid = int(cm["user_id"])
+                t_role = "ORGANIZER" if (cm.get("role") in ("OWNER", "ADMIN") or uid == organizer_id) else "MEMBER"
+                cur.execute(
+                    "INSERT INTO trip_member (trip_id, user_id, role, budget_ceiling, joining_city) "
+                    "VALUES (%s, %s, %s, 25000.00, 'Bengaluru') ON CONFLICT DO NOTHING",
+                    (trip_id, uid, t_role),
+                )
+            cur.execute(
+                "UPDATE chat_conversation SET trip_id = %s, updated_at = NOW() WHERE conversation_id = %s",
+                (trip_id, conv_id),
+            )
+            conn.commit()
+            return trip_id
+
+
+def update_trip_preferences(
+    trip_id: int,
+    *,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    budget_ceiling: float | None = None,
+) -> None:
+    with get_pg_conn() as conn:
+        with conn.cursor() as cur:
+            if start_date is not None:
+                eff_end = end_date if (end_date and end_date >= start_date) else (start_date + timedelta(days=3))
+                cur.execute(
+                    "UPDATE trip SET travel_window = daterange(%s, %s, '[]') WHERE trip_id = %s",
+                    (start_date, eff_end, trip_id),
+                )
+            if budget_ceiling is not None and float(budget_ceiling) > 0:
+                cur.execute(
+                    "UPDATE trip_member SET budget_ceiling = %s WHERE trip_id = %s",
+                    (round(float(budget_ceiling), 2), trip_id),
+                )
+            conn.commit()

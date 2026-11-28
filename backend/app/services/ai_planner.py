@@ -31,11 +31,11 @@ def _extract_intent_with_openai(prompt: str, available_slots: list[dict[str, Any
     system_prompt = (
         "You are Yatra's itinerary drafting copilot. "
         "Strict rules: Return valid JSON ONLY with keys: destination (string), summary (string), "
-        "selected_slot_ids (list of int matching provided slots), "
+        "selected_slot_ids (list of int matching provided slots ONLY when that slot's city matches the requested destination; otherwise []), "
         "transport_mode ('TRAIN'|'CAR'|'BUS'|'FLIGHT'|'NONE'), "
         "include_flight (bool), include_hotel (bool), prefer_budget_inr (number). "
-        "Pick transport_mode matching user preference (train, car, bus, cab, or flight; default TRAIN or CAR for regional trips unless flight requested). "
-        "Strictly zero emojis."
+        "Pick transport_mode matching user preference (train, car, bus, cab, or flight; default TRAIN or CAR for regional trips unless flight/plane requested). "
+        "Never replace a requested city like Delhi with Goa or Hampi. Strictly zero emojis."
     )
     headers = {
         "Authorization": f"Bearer {settings.openai_api_key}",
@@ -78,10 +78,12 @@ def _extract_intent_with_gemini(prompt: str, available_slots: list[dict[str, Any
         for s in available_slots
     ]
     system_prompt = (
-        "You are Yatra's untrusted itinerary drafting assistant. "
+        "You are Yatra's itinerary drafting assistant. "
         "Return strict JSON with keys: destination (string), summary (string), "
-        "selected_slot_ids (list of int), transport_mode ('TRAIN'|'CAR'|'BUS'|'FLIGHT'|'NONE'), "
-        "include_flight (bool), include_hotel (bool), prefer_budget_inr (number)."
+        "selected_slot_ids (list of int matching Available slots ONLY when the slot's city matches the user's destination; otherwise return []), "
+        "transport_mode ('TRAIN'|'CAR'|'BUS'|'FLIGHT'|'NONE'), "
+        "include_flight (bool), include_hotel (bool), prefer_budget_inr (number). "
+        "If the user asked for a destination like Delhi, set destination='Delhi' and selected_slot_ids=[]."
     )
     candidates = []
     for m in (settings.gemini_model, "gemini-2.5-flash", "gemini-flash-lite-latest", "gemini-flash-latest"):
@@ -115,23 +117,157 @@ def _extract_intent_with_gemini(prompt: str, available_slots: list[dict[str, Any
     return None
 
 
+_KNOWN_DESTINATIONS = (
+    ("old goa", "Old Goa"),
+    ("new delhi", "New Delhi"),
+    ("delhi", "Delhi"),
+    ("hampi", "Hampi"),
+    ("goa", "Old Goa"),
+    ("jaipur", "Jaipur"),
+    ("manali", "Manali"),
+    ("shimla", "Shimla"),
+    ("kerala", "Kerala"),
+    ("mumbai", "Mumbai"),
+    ("bengaluru", "Bengaluru"),
+    ("bangalore", "Bengaluru"),
+    ("udaipur", "Udaipur"),
+    ("rishikesh", "Rishikesh"),
+    ("varanasi", "Varanasi"),
+    ("agra", "Agra"),
+)
+
+_MONTH_PREFIXES = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+
+
+def parse_prompt_date(text: str) -> datetime | None:
+    lower = (text or "").lower()
+    now = datetime.now(timezone.utc)
+    iso_m = re.search(r"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b", lower)
+    if iso_m:
+        try:
+            return datetime(int(iso_m.group(1)), int(iso_m.group(2)), int(iso_m.group(3)), 8, 0, tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    # e.g. "12th december 2026", "12 decemeber 2026", "12 dec"
+    m1 = re.search(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]{3,12})(?:\s+(20\d{2}))?\b", lower)
+    if m1 and m1.group(2)[:3] in _MONTH_PREFIXES:
+        day = int(m1.group(1))
+        month = _MONTH_PREFIXES[m1.group(2)[:3]]
+        year = int(m1.group(3)) if m1.group(3) else (now.year if month >= now.month else now.year + 1)
+        try:
+            return datetime(year, month, day, 8, 0, tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    # e.g. "december 12 2026"
+    m2 = re.search(r"\b([a-z]{3,12})\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(20\d{2}))?\b", lower)
+    if m2 and m2.group(1)[:3] in _MONTH_PREFIXES:
+        month = _MONTH_PREFIXES[m2.group(1)[:3]]
+        day = int(m2.group(2))
+        year = int(m2.group(3)) if m2.group(3) else (now.year if month >= now.month else now.year + 1)
+        try:
+            return datetime(year, month, day, 8, 0, tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    return None
+
+
+def parse_prompt_budget(text: str) -> float | None:
+    lower = (text or "").lower().replace(",", "")
+    k_m = re.search(r"\b(\d+(?:\.\d+)?)\s*k\b", lower)
+    if k_m:
+        return round(float(k_m.group(1)) * 1000.0, 2)
+    b_m = re.search(r"(?:budget(?:\s+is)?|under|max|limit|ceiling|inr|rs\.?|₹)\s*[:=]?\s*(\d{3,7})", lower)
+    if b_m:
+        return round(float(b_m.group(1)), 2)
+    n_m = re.search(r"\b(\d{4,7})\b", lower)
+    if n_m:
+        return round(float(n_m.group(1)), 2)
+    return None
+
+
+def extract_destination(prompt: str, fallback: str = "Goa & Hampi") -> str:
+    lower = (prompt or "").lower()
+    for needle, label in _KNOWN_DESTINATIONS:
+        if re.search(rf"\b{re.escape(needle)}\b", lower):
+            return label
+    m = re.search(
+        r"\b(?:plan|trip|itinerary|travel|fly|go|head)\s+(?:to|for|in)\s+(?:a\s+|the\s+)?([a-zA-Z][a-zA-Z\s-]{1,28})",
+        lower,
+    )
+    if m:
+        candidate = re.split(r"\b(?:by|via|with|under|budget|on|for|from|in)\b", m.group(1))[0].strip(" ,.!?;:")
+        words = [w for w in candidate.split() if w not in ("trip", "plan", "holiday", "vacation", "tour", "itinerary")]
+        if words:
+            return " ".join(w.title() for w in words[:3])
+    return fallback
+
+
+def _build_destination_sightseeing_legs(
+    dest: str,
+    base_dt: datetime,
+    member_count: int,
+    participants: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    n = max(1, member_count)
+    key = dest.lower()
+    if "delhi" in key:
+        specs = [
+            ("ATTRACTION", "Red Fort & Chandni Chowk Heritage Circuit", 10, 12, 850.0 * n),
+            ("ACTIVITY", "Qutub Minar & Humayun's Tomb Guided Tour", 15, 17, 750.0 * n),
+        ]
+    elif "jaipur" in key:
+        specs = [
+            ("ATTRACTION", "Amber Fort & Sheesh Mahal Morning Pass", 10, 12, 800.0 * n),
+            ("ACTIVITY", "Hawa Mahal & Pink City Bazaar Walk", 15, 17, 650.0 * n),
+        ]
+    elif "manali" in key or "shimla" in key:
+        specs = [
+            ("ATTRACTION", f"{dest} Solang & Ridge Scenic Excursion", 10, 12, 1100.0 * n),
+            ("ACTIVITY", f"{dest} Old Town & Mall Road Walk", 15, 17, 600.0 * n),
+        ]
+    else:
+        specs = [
+            ("ATTRACTION", f"{dest} Iconic Heritage & Landmarks Tour", 10, 12, 800.0 * n),
+            ("ACTIVITY", f"{dest} Cultural & Culinary Evening Circuit", 15, 17, 650.0 * n),
+        ]
+    legs = []
+    for kind, title, h_start, h_end, cost in specs:
+        legs.append(
+            {
+                "kind": kind,
+                "title": title,
+                "poi_id": None,
+                "slot_id": None,
+                "start": base_dt.replace(hour=h_start, minute=0, second=0, microsecond=0),
+                "end": base_dt.replace(hour=h_end, minute=0, second=0, microsecond=0),
+                "est_cost_inr": cost,
+                "supplier_meta": {"destination": dest, "curated": True, "participants": n},
+                "participants": participants,
+            }
+        )
+    return legs
+
+
 def _infer_transport_mode(prompt: str, intent: dict[str, Any] | None = None) -> str:
     lower = (prompt or "").lower()
     if any(k in lower for k in ("no transport", "own transport", "no travel")):
         return "NONE"
+    if any(k in lower for k in ("plane", "flight", "fly", "air ", "airport", "akasa", "indigo")):
+        return "FLIGHT"
     if any(k in lower for k in ("train", "rail", "vande bharat", "shatabdi", "express")):
         return "TRAIN"
     if any(k in lower for k in ("car", "cab", "taxi", "drive", "road trip", "suv", "innova")):
         return "CAR"
     if any(k in lower for k in ("bus", "volvo", "sleeper", "coach")):
         return "BUS"
-    if any(k in lower for k in ("flight", "fly", "air ", "airport", "akasa", "indigo")):
-        return "FLIGHT"
     if intent and intent.get("transport_mode") in ("TRAIN", "CAR", "BUS", "FLIGHT", "NONE"):
         return str(intent["transport_mode"])
     if intent and intent.get("include_flight") is False:
         return "NONE"
-    return "TRAIN"
+    return "FLIGHT" if any(k in lower for k in ("delhi", "mumbai", "kerala", "jaipur")) else "TRAIN"
 
 
 def _build_transport_leg_spec(dest: str, mode: str, member_count: int, base_dt: datetime) -> dict[str, Any] | None:
@@ -176,28 +312,23 @@ def _build_transport_leg_spec(dest: str, mode: str, member_count: int, base_dt: 
 
 
 def _extract_intent_local(prompt: str, available_slots: list[dict[str, Any]]) -> dict[str, Any]:
-    lower = prompt.lower()
-    if "old goa" in lower:
-        city = "Old Goa"
-    elif "goa" in lower and "hampi" not in lower:
-        city = "Old Goa"
-    elif "hampi" in lower:
-        city = "Hampi"
-    else:
-        city = "Goa & Hampi"
+    lower = (prompt or "").lower()
+    city = extract_destination(prompt, fallback="Goa & Hampi")
+    prefer_budget = parse_prompt_budget(prompt) or 15000.0
 
-    budget_match = re.search(r"(\d{4,6})", lower.replace(",", ""))
-    prefer_budget = float(budget_match.group(1)) if budget_match else 15000.0
+    is_default_goa_hampi = city in ("Old Goa", "Hampi", "Goa & Hampi")
     matching_slots = [
         s for s in available_slots
         if city.lower() in str(s.get("city", "")).lower() or any(w in str(s.get("city", "")).lower() for w in city.lower().split())
-    ] or available_slots[:2]
+    ]
+    if not matching_slots and is_default_goa_hampi:
+        matching_slots = available_slots[:2]
     chosen = [
         s["slot_id"]
         for s in matching_slots
         if s.get("seats_remaining", s.get("capacity_total", 40) - s.get("seats_taken", 0)) > 0
     ][:2]
-    if not chosen and matching_slots:
+    if not chosen and matching_slots and is_default_goa_hampi:
         chosen = [matching_slots[0]["slot_id"]]
 
     t_mode = _infer_transport_mode(prompt)
@@ -316,10 +447,11 @@ def _execute_draft_in_memory(
         except Exception:
             draft_doc_id = "draft_local_1"
 
-    dest = intent.get("destination", "Goa & Hampi")
+    dest = intent.get("destination") or extract_destination(prompt, fallback="Goa & Hampi")
     next_ver = len(itinerary_repo.list_trip_itineraries(trip_id)) + 1
     new_itin_id = next_ver
-    base_dt = datetime(2026, 12, 18, 8, 0, tzinfo=timezone.utc)
+    parsed_dt = parse_prompt_date(prompt)
+    base_dt = parsed_dt or datetime(2026, 12, 18, 8, 0, tzinfo=timezone.utc)
     t_mode = _infer_transport_mode(prompt, intent)
     created_legs: list[dict[str, Any]] = []
     participants = [{"user_id": m["user_id"], "full_name": m["full_name"]} for m in members]
@@ -361,9 +493,13 @@ def _execute_draft_in_memory(
         seq += 1
 
     slot_lookup = {int(s["slot_id"]): s for s in available_slots}
+    added_slots = 0
     for sid in intent.get("selected_slot_ids", []):
         slot = slot_lookup.get(int(sid))
-        if slot:
+        if slot and (
+            dest.lower() in str(slot.get("city", "")).lower()
+            or dest in ("Goa & Hampi", "Old Goa", "Hampi")
+        ):
             created_legs.append({
                 "leg_id": 10 + next_ver * 10 + seq,
                 "itinerary_id": new_itin_id,
@@ -376,6 +512,24 @@ def _execute_draft_in_memory(
                 "poi_id": slot["poi_id"],
                 "slot_id": slot["slot_id"],
                 "supplier_meta": {"circuit": slot["circuit"], "seats_requested": len(members)},
+                "participants": participants,
+            })
+            seq += 1
+            added_slots += 1
+    if added_slots == 0:
+        for sg in _build_destination_sightseeing_legs(dest, base_dt, len(members), participants):
+            created_legs.append({
+                "leg_id": 10 + next_ver * 10 + seq,
+                "itinerary_id": new_itin_id,
+                "seq": seq,
+                "kind": sg["kind"],
+                "title": sg["title"],
+                "span_start": sg["start"].isoformat(),
+                "span_end": sg["end"].isoformat(),
+                "est_cost_inr": sg["est_cost_inr"],
+                "poi_id": None,
+                "slot_id": None,
+                "supplier_meta": sg["supplier_meta"],
                 "participants": participants,
             })
             seq += 1
@@ -484,12 +638,16 @@ def _execute_draft_with_pg(
         except Exception:
             draft_id = "draft_local"
 
-    start_date = trip["travel_window"].lower
+    parsed_dt = parse_prompt_date(prompt)
+    parsed_budget = parse_prompt_budget(prompt)
+    start_date = parsed_dt.date() if parsed_dt else trip["travel_window"].lower
     base_dt = datetime(start_date.year, start_date.month, start_date.day, 8, 0, tzinfo=timezone.utc)
+    dest = str(intent.get("destination") or "").strip() or extract_destination(prompt, fallback="Goa & Hampi")
+    intent["destination"] = dest
     candidate_legs: list[dict[str, Any]] = []
 
     t_mode = _infer_transport_mode(prompt, intent)
-    t_spec = _build_transport_leg_spec(intent["destination"], t_mode, len(members), base_dt)
+    t_spec = _build_transport_leg_spec(dest, t_mode, len(members), base_dt)
     if t_spec:
         candidate_legs.append(
             {
@@ -509,20 +667,24 @@ def _execute_draft_with_pg(
         candidate_legs.append(
             {
                 "kind": "HOTEL",
-                "title": f"{intent['destination']} Heritage Group Stay",
+                "title": f"{dest} Group Stay & Breakfast",
                 "poi_id": None,
                 "slot_id": None,
                 "start": hotel_start,
                 "end": hotel_start + timedelta(hours=2),
                 "est_cost_inr": 2400.0 * len(members),
-                "supplier_meta": {"rooms": max(1, (len(members) + 1) // 2), "meal_plan": "breakfast"},
+                "supplier_meta": {"rooms": max(1, (len(members) + 1) // 2), "meal_plan": "breakfast", "destination": dest},
             }
         )
 
     slot_lookup = {s["slot_id"]: s for s in available_slots}
+    added_pg_slots = 0
     for sid in intent.get("selected_slot_ids", []):
         slot = slot_lookup.get(sid)
-        if slot:
+        if slot and (
+            dest.lower() in str(slot.get("city", "")).lower()
+            or dest in ("Goa & Hampi", "Old Goa", "Hampi")
+        ):
             candidate_legs.append(
                 {
                     "kind": "ATTRACTION",
@@ -535,12 +697,26 @@ def _execute_draft_with_pg(
                     "supplier_meta": {"circuit": slot["circuit"], "seats_requested": len(members)},
                 }
             )
+            added_pg_slots += 1
+    if added_pg_slots == 0:
+        for sg in _build_destination_sightseeing_legs(dest, base_dt, len(members), []):
+            candidate_legs.append(sg)
 
     with conn.cursor() as cur:
+        if parsed_dt is not None:
+            cur.execute(
+                "UPDATE trip SET travel_window = daterange(%s, %s, '[]') WHERE trip_id = %s",
+                (start_date, start_date + timedelta(days=3), trip_id),
+            )
+        if parsed_budget is not None and parsed_budget > 0:
+            cur.execute(
+                "UPDATE trip_member SET budget_ceiling = %s WHERE trip_id = %s",
+                (round(parsed_budget / max(1, len(members)), 2), trip_id),
+            )
         cur.execute(
             "INSERT INTO itinerary (trip_id, version, status, summary) "
             "VALUES (%s, %s, 'DRAFT', %s) RETURNING *",
-            (trip_id, next_version, intent["summary"]),
+            (trip_id, next_version, intent.get("summary") or f"{dest} Group Plan"),
         )
         itinerary = cur.fetchone()
         itinerary_id = itinerary["itinerary_id"]

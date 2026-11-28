@@ -436,3 +436,78 @@ def test_goal1_rbac_oversell_gist_overlap_holds_and_realtime():
             assert client.delete(f"/api/itineraries/legs/{target_leg_id}", headers=h1).status_code == 409
     finally:
         _cleanup(created_trips, created_convs)
+
+
+def test_standalone_group_chat_delhi_plan_date_budget_and_cost():
+    """+New standalone GROUP chats auto-link a Trip on planning prompts and handle Delhi, dates, budget, and cost."""
+    created_trips: list[int] = []
+    created_convs: list[int] = []
+    try:
+        with TestClient(app) as client:
+            u1 = _login(client, "dilraj@yatra.local")
+            h1 = _headers(u1["token"])
+
+            # Create a standalone GROUP chat (trip_id = None, matching '+ New' in Chat Hub)
+            conv_res = client.post(
+                "/api/chat/conversations",
+                headers=h1,
+                json={"kind": "GROUP", "title": "Pytest TEST GROUP", "agent_enabled": True, "agent_mode": "ACTIVE"},
+            )
+            assert conv_res.status_code == 201, conv_res.text
+            conv = conv_res.json()["conversation"]
+            assert conv["trip_id"] is None
+            conv_id = conv["conversation_id"]
+            created_convs.append(conv_id)
+
+            # 1) Ask @copilot to make a plan to Delhi inside the standalone group
+            m1 = client.post(
+                f"/api/chat/conversations/{conv_id}/messages",
+                headers=h1,
+                json={"body": "@copilot MAKE A PLAN TO DELHI"},
+            )
+            assert m1.status_code == 201, m1.text
+            d1 = m1.json()
+            assert d1["agent_message"] is not None
+            trip_id = d1["agent_message"]["agent_metadata_json"]["trip_id"]
+            assert trip_id is not None
+            created_trips.append(int(trip_id))
+            assert "Delhi" in d1["agent_message"]["body"]
+
+            # 2) Follow-up without @copilot: "VIA PLANE , ONLY 1 MEMBER IN GROUP"
+            m2 = client.post(
+                f"/api/chat/conversations/{conv_id}/messages",
+                headers=h1,
+                json={"body": "VIA PLANE , ONLY 1 MEMBER IN GROUP"},
+            )
+            assert m2.status_code == 201
+            d2 = m2.json()
+            assert d2["agent_message"] is not None
+            assert "Flight" in d2["agent_message"]["body"]
+
+            # 3) Date + Budget update (with 'DECEMEBER' typo): updates preferences instead of canned Budget Check
+            m3 = client.post(
+                f"/api/chat/conversations/{conv_id}/messages",
+                headers=h1,
+                json={"body": "@copilot 12TH DECEMEBER 2026, BUDGET IS 50000"},
+            )
+            assert m3.status_code == 201
+            d3 = m3.json()
+            assert d3["agent_message"] is not None
+            assert "12 Dec 2026" in d3["agent_message"]["body"]
+            assert "50,000" in d3["agent_message"]["body"]
+            assert "Within Budget" in d3["agent_message"]["body"]
+
+            # 4) Plan cost check returns real Delhi plan cost vs budget
+            m4 = client.post(
+                f"/api/chat/conversations/{conv_id}/messages",
+                headers=h1,
+                json={"body": "@copilot plan status PLAN COST"},
+            )
+            assert m4.status_code == 201
+            d4 = m4.json()
+            assert d4["agent_message"] is not None
+            assert "Est. Total: INR" in d4["agent_message"]["body"]
+            assert "Budget: INR 50,000" in d4["agent_message"]["body"]
+            assert "Not Started" not in d4["agent_message"]["body"]
+    finally:
+        _cleanup(created_trips, created_convs)
