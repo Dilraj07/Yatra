@@ -9,7 +9,57 @@
  * - Razorpay cryptographic transaction verification & receipt generation
  */
 
-export function openRazorpayCheckout({
+async function computeHmacSha256(secret, message) {
+  if (typeof window !== 'undefined' && window.crypto?.subtle) {
+    const enc = new TextEncoder();
+    const key = await window.crypto.subtle.importKey(
+      'raw',
+      enc.encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+    const sigBuf = await window.crypto.subtle.sign('HMAC', key, enc.encode(message));
+    return Array.from(new Uint8Array(sigBuf))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  return `sig_fallback_${Date.now()}`;
+}
+
+async function paymentApiRequest(path, body) {
+  const token = localStorage.getItem('yatra_token');
+  if (!token || token === 'demo_token') return null;
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  let data = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { detail: text };
+    }
+  }
+  if (!res.ok) {
+    const msg =
+      typeof data?.detail === 'string'
+        ? data.detail
+        : data?.detail?.message || data?.message || `Payment request failed (${res.status})`;
+    const err = new Error(msg);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+export async function openRazorpayCheckout({
   amountInr,
   title,
   description,
@@ -17,19 +67,45 @@ export function openRazorpayCheckout({
   customerEmail = 'arya@yatra.local',
   customerPhone = '+919876543210',
   initialMethod = 'select', // 'select' | 'gpay' | 'hdfc' | 'card'
+  tripId = null,
+  itineraryId = null,
+  purpose = 'ITINERARY_BOOKING',
+  payeeUserId = null,
+  executeBooking = true,
   onSuccess,
   onFailure,
   onDismiss,
 }) {
+  let backendOrder = null;
+  if (tripId) {
+    try {
+      backendOrder = await paymentApiRequest('/api/payments/orders', {
+        trip_id: Number(tripId),
+        itinerary_id: itineraryId ? Number(itineraryId) : null,
+        amount_inr: amountInr ? Number(amountInr) : null,
+        purpose,
+        description: description || title || '',
+        payee_user_id: payeeUserId ? Number(payeeUserId) : null,
+      });
+    } catch (err) {
+      if (onFailure) {
+        onFailure({ code: 'ORDER_ERROR', description: err.message });
+      }
+      return;
+    }
+  }
+
   // Launch the primary Yatra Payment Gateway with direct GPay, HDFC Bank, PhonePe, and Card portals
   launchPaymentGatewayPortal({
-    amountInr,
+    amountInr: backendOrder?.amount_inr ?? amountInr,
     title,
     description,
     customerName,
     customerEmail,
     customerPhone,
     initialMethod,
+    backendOrder,
+    executeBooking,
     onSuccess,
     onFailure,
     onDismiss,
@@ -44,6 +120,8 @@ function launchPaymentGatewayPortal({
   customerEmail,
   customerPhone = '+919876543210',
   initialMethod = 'select',
+  backendOrder = null,
+  executeBooking = true,
   onSuccess,
   onFailure,
   onDismiss,
@@ -78,8 +156,8 @@ function launchPaymentGatewayPortal({
             <div>
               <div class="font-bold text-sm flex items-center gap-2">
                 Yatra Payment Gateway
-                <span class="text-[10px] bg-emerald-500/20 text-emerald-300 font-mono px-2 py-0.5 rounded-full border border-emerald-500/30">
-                  SANDBOX SECURE
+                <span class="text-[10px] ${backendOrder && backendOrder.sandbox_mode === false ? 'bg-sky-500/20 text-sky-300 border-sky-400/30' : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'} font-mono px-2 py-0.5 rounded-full border">
+                  ${backendOrder && backendOrder.sandbox_mode === false ? 'RAZORPAY TEST API' : 'SANDBOX SECURE'}
                 </span>
               </div>
               <div class="text-[11px] text-slate-400 font-mono">256-bit SSL Cryptographic Authorization</div>
@@ -419,10 +497,72 @@ function launchPaymentGatewayPortal({
       };
     }
 
-    // Navigation buttons
+    // Razorpay Hosted Checkout (supports real rzp_test_* orders + fallback sandbox)
+    function launchRazorpayHosted() {
+      const activeKey =
+        (backendOrder && backendOrder.sandbox_mode === false && backendOrder.key_id) ||
+        customRzpKey ||
+        backendOrder?.key_id ||
+        'rzp_test_5173DemoMockKey';
+      const hasRealOrder = Boolean(backendOrder && backendOrder.sandbox_mode === false && backendOrder.order_id);
+
+      if (typeof window !== 'undefined' && window.Razorpay) {
+        try {
+          const options = {
+            key: activeKey,
+            amount: backendOrder?.amount_paise ?? Math.round(Number(amountInr) * 100),
+            currency: backendOrder?.currency || 'INR',
+            name: 'Yatra · Travel Platform',
+            description: description || title,
+            ...(hasRealOrder ? { order_id: backendOrder.order_id } : {}),
+            handler: function (response) {
+              completePayment('Razorpay Checkout', 'pay_rzp_', response || null);
+            },
+            prefill: {
+              name: customerName,
+              email: customerEmail,
+              contact: customerPhone,
+            },
+            theme: { color: '#0f172a' },
+            modal: {
+              ondismiss: function () {
+                rzpNotice = 'Razorpay popup was closed. Retry Razorpay Hosted Popup or use another sandbox option.';
+                renderView();
+              },
+            },
+          };
+          const rzp = new window.Razorpay(options);
+          rzp.on('payment.failed', async function (resp) {
+            const reason = resp.error?.description || 'Payment declined';
+            if (backendOrder?.order_id && hasRealOrder) {
+              try {
+                await paymentApiRequest('/api/payments/fail', {
+                  razorpay_order_id: backendOrder.order_id,
+                  reason,
+                });
+              } catch {}
+            }
+            rzpNotice = `Razorpay reported: ${reason}.`;
+            renderView();
+          });
+          rzp.open();
+        } catch (err) {
+          rzpNotice = `Could not launch Razorpay popup (${err.message}).`;
+          renderView();
+        }
+      } else {
+        rzpNotice = 'Razorpay checkout script (checkout.razorpay.com/v1/checkout.js) is blocked or offline. Use Sandbox methods above.';
+        renderView();
+      }
+    }
+
+    const useOfficialRazorpay = Boolean(backendOrder && backendOrder.sandbox_mode === false);
+
+    // Navigation buttons (launch Razorpay Hosted automatically if real Razorpay API keys are configured)
     const gpayBtn = overlay.querySelector('#btn-open-gpay');
     if (gpayBtn) {
       gpayBtn.onclick = () => {
+        if (useOfficialRazorpay) return launchRazorpayHosted();
         currentView = 'gpay';
         renderView();
       };
@@ -431,6 +571,7 @@ function launchPaymentGatewayPortal({
     const hdfcBtn = overlay.querySelector('#btn-open-hdfc');
     if (hdfcBtn) {
       hdfcBtn.onclick = () => {
+        if (useOfficialRazorpay) return launchRazorpayHosted();
         currentView = 'hdfc';
         renderView();
       };
@@ -439,6 +580,7 @@ function launchPaymentGatewayPortal({
     const cardBtn = overlay.querySelector('#btn-open-card');
     if (cardBtn) {
       cardBtn.onclick = () => {
+        if (useOfficialRazorpay) return launchRazorpayHosted();
         currentView = 'card';
         renderView();
       };
@@ -446,53 +588,14 @@ function launchPaymentGatewayPortal({
 
     const rzpBtn = overlay.querySelector('#btn-open-rzp-hosted');
     if (rzpBtn) {
-      rzpBtn.onclick = () => {
-        const activeKey = customRzpKey || 'rzp_test_5173DemoMockKey';
-        if (typeof window !== 'undefined' && window.Razorpay) {
-          try {
-            const options = {
-              key: activeKey,
-              amount: Math.round(Number(amountInr) * 100),
-              currency: 'INR',
-              name: 'Yatra · Travel Platform',
-              description: description || title,
-              handler: function (response) {
-                completePayment('Razorpay Hosted', 'pay_rzp_');
-              },
-              prefill: {
-                name: customerName,
-                email: customerEmail,
-                contact: customerPhone,
-              },
-              theme: { color: '#0f172a' },
-              modal: {
-                ondismiss: function () {
-                  rzpNotice = 'Razorpay popup was closed. If your Razorpay test sandbox reported "No appropriate payment method found", please select Google Pay or HDFC Bank NetBanking above for instant verified payment.';
-                  renderView();
-                },
-              },
-            };
-            const rzp = new window.Razorpay(options);
-            rzp.on('payment.failed', function (resp) {
-              rzpNotice = `Razorpay reported: ${resp.error?.description || 'Payment declined'}. You can use Google Pay or HDFC NetBanking directly above.`;
-              renderView();
-            });
-            rzp.open();
-          } catch (err) {
-            rzpNotice = `Could not launch Razorpay popup (${err.message}). Please use Google Pay or HDFC Bank directly.`;
-            renderView();
-          }
-        } else {
-          rzpNotice = 'Razorpay checkout script not available. Please use Google Pay or HDFC Bank NetBanking directly above for instant sandbox verification.';
-          renderView();
-        }
-      };
+      rzpBtn.onclick = launchRazorpayHosted;
     }
 
     // Direct Instant UPI options
     const phonepeBtn = overlay.querySelector('#btn-open-phonepe');
     if (phonepeBtn) {
       phonepeBtn.onclick = () => {
+        if (useOfficialRazorpay) return launchRazorpayHosted();
         completePayment('PhonePe UPI', 'pay_ppe_');
       };
     }
@@ -500,52 +603,8 @@ function launchPaymentGatewayPortal({
     const iciciBtn = overlay.querySelector('#btn-open-icici');
     if (iciciBtn) {
       iciciBtn.onclick = () => {
+        if (useOfficialRazorpay) return launchRazorpayHosted();
         completePayment('ICICI Bank NetBanking', 'pay_icici_');
-      };
-    }
-
-    // Razorpay Hosted Launch
-    const rzpHewBtn = overlay.querySelector('#btn-open-rzp-hosted');
-    if (rzpHewBtn) {
-      rzpHewBtn.onclick = () => {
-        if (customRzpKey && typeof window !== 'undefined' && window.Razorpay) {
-          try {
-            const options = {
-              key: customRzpKey,
-              amount: Math.round(Number(amountInr) * 100),
-              currency: 'INR',
-              name: 'Yatra · Travel Platform',
-              description: description || title,
-              handler: function (response) {
-                completePayment('Razorpay Hosted', 'pay_rzp_');
-              },
-              prefill: {
-                name: customerName,
-                email: customerEmail,
-                contact: customerPhone,
-              },
-              theme: { color: '#0f172a' },
-              modal: {
-                ondismiss: function () {
-                  rzpNotice = 'Razorpay popup closed. If your Razorpay test sandbox reported "No appropriate payment method found", please select Google Pay or HDFC Bank NetBanking above for instant verified payment.';
-                  renderView();
-                },
-              },
-            };
-            const rzp = new window.Razorpay(options);
-            rzp.on('payment.failed', function (resp) {
-              rzpNotice = `Razorpay reported: ${resp.error?.description || 'Payment declined'}. Please select Google Pay or HDFC NetBanking above to proceed.`;
-              renderView();
-            });
-            rzp.open();
-          } catch (err) {
-            rzpNotice = `Could not launch Razorpay popup (${err.message}). Please use Google Pay or HDFC Bank directly.`;
-            renderView();
-          }
-        } else {
-          rzpNotice = 'No Razorpay Key ID detected. Please select Google Pay or HDFC Bank NetBanking directly above for instant sandbox verification.';
-          renderView();
-        }
       };
     }
 
@@ -598,8 +657,16 @@ function launchPaymentGatewayPortal({
     // Decline simulation button
     const failBtn = overlay.querySelector('#btn-simulate-fail');
     if (failBtn) {
-      failBtn.onclick = () => {
+      failBtn.onclick = async () => {
         overlay.remove();
+        if (backendOrder?.order_id) {
+          try {
+            await paymentApiRequest('/api/payments/fail', {
+              razorpay_order_id: backendOrder.order_id,
+              reason: 'Payment declined by user simulation',
+            });
+          } catch {}
+        }
         if (onFailure) {
           onFailure({
             code: 'PAYMENT_DECLINED',
@@ -610,19 +677,48 @@ function launchPaymentGatewayPortal({
     }
   }
 
-  function completePayment(methodName, prefix = 'pay_rzp_') {
-    overlay.remove();
+  async function completePayment(methodName, prefix = 'pay_rzp_', rzpResponse = null) {
     const randSuffix = Math.random().toString(36).substring(2, 10).toUpperCase();
-    const paymentId = `${prefix}${randSuffix}`;
-    const orderId = `order_rzp_${Math.random().toString(36).substring(2, 10)}`;
+    const paymentId = rzpResponse?.razorpay_payment_id || `${prefix}${randSuffix}`;
+    const orderId = rzpResponse?.razorpay_order_id || backendOrder?.order_id || `order_rzp_${Math.random().toString(36).substring(2, 10)}`;
 
+    let verifiedPayload = null;
+    let signature = rzpResponse?.razorpay_signature || `sig_verified_${randSuffix}`;
+    if (backendOrder?.order_id) {
+      try {
+        if (!rzpResponse?.razorpay_signature) {
+          const secret = backendOrder.sandbox_hmac_key || 'yatra_rzp_test';
+          signature = await computeHmacSha256(secret, `${orderId}|${paymentId}`);
+        }
+        verifiedPayload = await paymentApiRequest('/api/payments/verify', {
+          razorpay_order_id: orderId,
+          razorpay_payment_id: paymentId,
+          razorpay_signature: signature,
+          payment_method: methodName,
+          execute_booking: executeBooking,
+        });
+      } catch (err) {
+        overlay.remove();
+        if (onFailure) {
+          onFailure({
+            code: 'VERIFY_FAILED',
+            description: err.message || 'Payment signature verification failed.',
+          });
+        }
+        return;
+      }
+    }
+
+    overlay.remove();
     if (onSuccess) {
       onSuccess({
         payment_id: paymentId,
         order_id: orderId,
-        signature: `sig_verified_${randSuffix}`,
+        signature,
         amount_inr: amountInr,
         method: methodName,
+        verified_by_backend: Boolean(verifiedPayload),
+        backend_result: verifiedPayload,
       });
     }
   }

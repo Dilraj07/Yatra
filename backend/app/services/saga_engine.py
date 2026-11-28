@@ -2,6 +2,8 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+import psycopg
+
 from app.core.db import get_pg_conn
 from app.core.exceptions import ConflictError, DomainError, NotFoundError
 from app.services.suppliers import (
@@ -104,6 +106,7 @@ def execute_booking_saga(
     itinerary_id: int,
     payer_user_id: int,
     simulate_failure_at: str | None = None,
+    existing_payment_id: int | None = None,
 ) -> dict[str, Any]:
     try:
         with get_pg_conn() as conn:
@@ -120,7 +123,7 @@ def execute_booking_saga(
                 if itin["status"] not in ("APPROVED", "CONFIRMED"):
                     raise ConflictError(
                         f"Itinerary {itinerary_id} is '{itin['status']}'. "
-                        "It must reach 'APPROVED' via group quorum voting before booking."
+                        "It must reach 'APPROVED' via group voting before booking."
                     )
 
                 trip_id = itin["trip_id"]
@@ -146,9 +149,18 @@ def execute_booking_saga(
                 saga_id = cur.fetchone()["saga_id"]
                 conn.commit()
 
-        return _run_postgres_saga(saga_id, trip_id, itinerary_id, legs, member_count, payer_user_id, simulate_failure_at)
-    except Exception as pg_exc:
-        # Fallback in-memory execution so live demo and tests always complete reliably
+        return _run_postgres_saga(
+            saga_id,
+            trip_id,
+            itinerary_id,
+            legs,
+            member_count,
+            payer_user_id,
+            simulate_failure_at,
+            existing_payment_id=existing_payment_id,
+        )
+    except (RuntimeError, psycopg.OperationalError):
+        # Fallback in-memory execution only when PostgreSQL is offline
         return _run_in_memory_saga(itinerary_id, payer_user_id, simulate_failure_at)
 
 
@@ -339,6 +351,7 @@ def _run_postgres_saga(
     member_count: int,
     payer_user_id: int,
     simulate_failure_at: str | None,
+    existing_payment_id: int | None = None,
 ) -> dict[str, Any]:
     completed_holds: list[int] = []
     completed_steps: list[dict[str, Any]] = []
@@ -361,13 +374,22 @@ def _run_postgres_saga(
                         step = cur.fetchone()
                         step_seq += 1
 
-                        seats_needed = int((leg.get("supplier_meta") or {}).get("seats", member_count))
+                        # Reuse an existing HELD hold if Goal 1 already reserved seats for this leg
                         cur.execute(
-                            "INSERT INTO slot_hold (slot_id, leg_id, seats, state) "
-                            "VALUES (%s, %s, %s, 'HELD') RETURNING hold_id",
-                            (leg["slot_id"], leg["leg_id"], seats_needed),
+                            "SELECT hold_id FROM slot_hold WHERE leg_id = %s AND state = 'HELD' ORDER BY hold_id DESC LIMIT 1",
+                            (leg["leg_id"],),
                         )
-                        hold_id = cur.fetchone()["hold_id"]
+                        existing_hold = cur.fetchone()
+                        if existing_hold:
+                            hold_id = existing_hold["hold_id"]
+                        else:
+                            seats_needed = int((leg.get("supplier_meta") or {}).get("seats", member_count))
+                            cur.execute(
+                                "INSERT INTO slot_hold (slot_id, leg_id, seats, state) "
+                                "VALUES (%s, %s, %s, 'HELD') RETURNING hold_id",
+                                (leg["slot_id"], leg["leg_id"], seats_needed),
+                            )
+                            hold_id = cur.fetchone()["hold_id"]
                         completed_holds.append(hold_id)
 
                         cur.execute(
@@ -440,25 +462,46 @@ def _run_postgres_saga(
                 conn.commit()
 
         try:
-            pay_res = charge_payment_razorpay(
-                trip_id, saga_id, pay_idem, total_cost_inr, simulate_failure=(simulate_failure_at == "PAYMENT")
-            )
-            with get_pg_conn() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "INSERT INTO payment (trip_id, user_id, saga_id, razorpay_order_id, razorpay_payment_id, amount_inr, status) "
-                        "VALUES (%s, %s, %s, %s, %s, %s, 'CAPTURED') RETURNING *",
-                        (trip_id, payer_user_id, saga_id, pay_res["order_id"], pay_res["payment_id"], total_cost_inr),
-                    )
-                    payment_record = cur.fetchone()
-                    cur.execute(
-                        "UPDATE saga_step SET state = 'COMPLETED', supplier_ref = %s, updated_at = NOW() WHERE step_id = %s",
-                        (pay_res["payment_id"], pay_step["step_id"]),
-                    )
-                    conn.commit()
-            completed_steps.append(
-                {"step_id": pay_step["step_id"], "step_type": "COLLECT_PAYMENT", "supplier_ref": pay_res["payment_id"]}
-            )
+            if existing_payment_id is not None and simulate_failure_at != "PAYMENT":
+                with get_pg_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "UPDATE payment SET saga_id = %s, updated_at = NOW() "
+                            "WHERE payment_id = %s AND trip_id = %s AND status = 'CAPTURED' RETURNING *",
+                            (saga_id, existing_payment_id, trip_id),
+                        )
+                        payment_record = cur.fetchone()
+                        if not payment_record:
+                            raise RuntimeError(f"Captured payment #{existing_payment_id} not found for trip {trip_id}")
+                        pay_ref = payment_record.get("razorpay_payment_id") or payment_record["razorpay_order_id"]
+                        cur.execute(
+                            "UPDATE saga_step SET state = 'COMPLETED', supplier_ref = %s, updated_at = NOW() WHERE step_id = %s",
+                            (pay_ref, pay_step["step_id"]),
+                        )
+                        conn.commit()
+                completed_steps.append(
+                    {"step_id": pay_step["step_id"], "step_type": "COLLECT_PAYMENT", "supplier_ref": pay_ref}
+                )
+            else:
+                pay_res = charge_payment_razorpay(
+                    trip_id, saga_id, pay_idem, total_cost_inr, simulate_failure=(simulate_failure_at == "PAYMENT")
+                )
+                with get_pg_conn() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "INSERT INTO payment (trip_id, user_id, saga_id, razorpay_order_id, razorpay_payment_id, amount_inr, status) "
+                            "VALUES (%s, %s, %s, %s, %s, %s, 'CAPTURED') RETURNING *",
+                            (trip_id, payer_user_id, saga_id, pay_res["order_id"], pay_res["payment_id"], total_cost_inr),
+                        )
+                        payment_record = cur.fetchone()
+                        cur.execute(
+                            "UPDATE saga_step SET state = 'COMPLETED', supplier_ref = %s, updated_at = NOW() WHERE step_id = %s",
+                            (pay_res["payment_id"], pay_step["step_id"]),
+                        )
+                        conn.commit()
+                completed_steps.append(
+                    {"step_id": pay_step["step_id"], "step_type": "COLLECT_PAYMENT", "supplier_ref": pay_res["payment_id"]}
+                )
         except Exception as pay_exc:
             with get_pg_conn() as conn:
                 with conn.cursor() as cur:

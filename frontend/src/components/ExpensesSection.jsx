@@ -67,9 +67,15 @@ export default function ExpensesSection({ activeTripId, tripDetail, finances, on
                         title: `Settle: ${s.from_name} to ${s.to_name}`,
                         description: 'Group expense settlement',
                         customerName: s.from_name,
+                        tripId: activeTripId,
+                        purpose: 'EXPENSE_SETTLEMENT',
+                        payeeUserId: s.to_user_id,
+                        executeBooking: false,
                         onSuccess: async (paymentDetails) => {
                           try {
-                            await settleSplitTransfer(activeTripId, s, paymentDetails);
+                            if (!paymentDetails.verified_by_backend) {
+                              await settleSplitTransfer(activeTripId, s, paymentDetails);
+                            }
                             notify('success', `Settled ₹${Number(s.amount_inr).toLocaleString()} (${paymentDetails.payment_id}).`);
                           } catch (err) {
                             notify('error', err.message, err.pgDetail);

@@ -80,6 +80,7 @@ export default function ChatWindow({
   onProposePlan,
   onVotePlan,
   onFinalizePlan,
+  onPayPlan,
 }) {
   const [showSearchBar, setShowSearchBar] = useState(false);
   const [replyTo, setReplyTo] = useState(null);
@@ -682,6 +683,22 @@ export default function ChatWindow({
                               )}
                             </div>
                           );
+                        }
+                        if (meta.classification === 'ITINERARY_APPROVED' && meta.itinerary_id) {
+                          const r = planSnapshot?.readiness || {};
+                          if (r.itinerary_status === 'APPROVED') {
+                            return (
+                              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => onPayPlan?.(meta.itinerary_id)}
+                                  className="px-3 py-1.5 rounded-pill bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold"
+                                >
+                                  Pay &amp; Book (INR {Number(r.total_cost_inr || 0).toLocaleString()})
+                                </button>
+                              </div>
+                            );
+                          }
                         }
                         if (meta.classification === 'PLAN_DRAFT' && meta.itinerary_id) {
                           return (

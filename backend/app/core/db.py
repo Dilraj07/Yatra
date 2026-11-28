@@ -22,7 +22,7 @@ def ensure_chat_schema() -> None:
     """Apply idempotent chat/agent/task/plan migrations if PostgreSQL is reachable."""
     if pg_pool is None:
         return
-    for filename in ("002_group_chat_system.sql", "003_agent_plan_orchestration.sql"):
+    for filename in ("002_group_chat_system.sql", "003_agent_plan_orchestration.sql", "004_payment_system.sql"):
         sql_path = _MIGRATIONS_DIR / filename
         if not sql_path.exists():
             continue

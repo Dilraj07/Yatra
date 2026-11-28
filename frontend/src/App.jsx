@@ -11,6 +11,7 @@ import {
   Wallet,
   Vote,
   Plane,
+  CreditCard,
 } from 'lucide-react';
 import { useUser, useClerk, UserButton } from '@clerk/react';
 import { apiRequest, clearAuthSession, getStoredUser, clerkSync } from './api/client';
@@ -23,6 +24,7 @@ import VotingSection from './components/VotingSection';
 import ExpensesSection from './components/ExpensesSection';
 import OperatorSection from './components/OperatorSection';
 import LiveRadarSection from './components/LiveRadarSection';
+import SagaSection from './components/SagaSection';
 import NotificationPopover from './components/chat/NotificationPopover';
 import { chatApi, getChatAuthToken } from './api/chatApi';
 
@@ -32,6 +34,7 @@ const WORKSPACE_TABS = [
   { id: 'radar', label: 'Flights & Stays', icon: Plane },
   { id: 'tickets', label: 'Tickets', icon: Ticket },
   { id: 'voting', label: 'Approvals', icon: Vote },
+  { id: 'payments', label: 'Bookings & Pay', icon: CreditCard },
   { id: 'expenses', label: 'Expenses', icon: Wallet },
   { id: 'trips', label: 'Trips', icon: Compass },
 ];
@@ -86,6 +89,8 @@ export default function App({ hasClerk = true }) {
   const [itineraries, setItineraries] = useState([]);
   const [proposals, setProposals] = useState([]);
   const [finances, setFinances] = useState(null);
+  const [paymentSummary, setPaymentSummary] = useState(null);
+  const [sagas, setSagas] = useState([]);
   const [slots, setSlots] = useState([]);
   const [holds, setHolds] = useState([]);
   const [notifications, setNotifications] = useState([]);
@@ -151,16 +156,20 @@ export default function App({ hasClerk = true }) {
       const resolvedTripId = tid || tripsData[0]?.trip_id;
       if (resolvedTripId) {
         setActiveTripId(resolvedTripId);
-        const [detail, itins, props, fin] = await Promise.all([
+        const [detail, itins, props, fin, paySum, sagaList] = await Promise.all([
           apiRequest(`/api/trips/${resolvedTripId}`),
           apiRequest(`/api/itineraries/trip/${resolvedTripId}`),
           apiRequest(`/api/voting/trip/${resolvedTripId}`),
           apiRequest(`/api/expenses/trip/${resolvedTripId}`),
+          apiRequest(`/api/payments/trip/${resolvedTripId}`).catch(() => null),
+          apiRequest(`/api/saga/trip/${resolvedTripId}`).catch(() => []),
         ]);
         setTripDetail(detail);
         setItineraries(itins);
         setProposals(props);
         setFinances(fin);
+        setPaymentSummary(paySum);
+        setSagas(Array.isArray(sagaList) ? sagaList : []);
       }
     } catch (err) {
       notify('error', `Sync error: ${err.message}`);
@@ -424,6 +433,17 @@ export default function App({ hasClerk = true }) {
               tripDetail={tripDetail}
               proposals={proposals}
               itineraries={itineraries}
+              currentUser={user}
+              onRefresh={refreshAll}
+              notify={notify}
+            />
+          )}
+          {activeTab === 'payments' && (
+            <SagaSection
+              activeTripId={activeTripId}
+              itineraries={itineraries}
+              sagas={sagas}
+              paymentSummary={paymentSummary}
               currentUser={user}
               onRefresh={refreshAll}
               notify={notify}

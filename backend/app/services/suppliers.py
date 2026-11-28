@@ -192,6 +192,22 @@ def charge_payment_razorpay(
 
 
 def refund_payment_razorpay(trip_id: int, saga_id: int, payment_id: str, amount_inr: float) -> dict[str, Any]:
+    if settings.razorpay_key_id and settings.razorpay_key_secret and str(payment_id).startswith("pay_"):
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                r = client.post(
+                    f"https://api.razorpay.com/v1/payments/{payment_id}/refund",
+                    auth=(settings.razorpay_key_id, settings.razorpay_key_secret),
+                    json={"amount": int(round(amount_inr * 100))},
+                )
+                if r.status_code in (200, 201):
+                    data = r.json()
+                    resp = {"status": data.get("status", "refunded"), "refund_id": data["id"], "payment_id": payment_id}
+                    _log_snapshot(trip_id, saga_id, "razorpay", "refund_payment", {"payment_id": payment_id, "amount_inr": amount_inr}, resp, "razorpay_test_api")
+                    return resp
+        except Exception as exc:
+            _log_snapshot(trip_id, saga_id, "razorpay", "refund_fallback", {"payment_id": payment_id, "reason": str(exc)}, {}, "sandbox_local")
+
     resp = {"status": "refunded", "refund_id": f"rfnd_{uuid.uuid4().hex[:12]}", "payment_id": payment_id}
     _log_snapshot(trip_id, saga_id, "razorpay", "refund_payment", {"payment_id": payment_id, "amount_inr": amount_inr}, resp, "sandbox_local")
     return resp

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Calendar, Lock, Plus, RefreshCw, Sparkles } from 'lucide-react';
 import { chatApi, getActiveChatUser, getChatAuthToken } from '../api/chatApi';
+import { openRazorpayCheckout } from '../api/payment';
 import { ChatRealtimeClient } from '../api/chatRealtime';
 import ChatWindow from './chat/ChatWindow';
 import ContextDrawer from './chat/ContextDrawer';
@@ -374,7 +375,7 @@ export default function TripChatHub({
           return;
         }
 
-        if (event === 'proposal_updated' || event === 'hold_updated') {
+        if (event === 'proposal_updated' || event === 'hold_updated' || event === 'payment_updated') {
           if (data.trip_id) {
             chatApi.getTripPlanSnapshot(data.trip_id).then(setPlanSnapshot).catch(() => {});
             onRefreshRef.current?.(data.trip_id);
@@ -599,6 +600,36 @@ export default function TripChatHub({
     } catch (err) {
       showError(err.message);
     }
+  }
+
+  function handlePayAndBookPlan(itineraryId = null) {
+    if (!convDetail?.trip_id) return;
+    const itin = planSnapshot?.active_itinerary;
+    const targetItinId = itineraryId || itin?.itinerary_id;
+    const totalInr = Number(planSnapshot?.readiness?.total_cost_inr || 0);
+    if (!targetItinId || totalInr <= 0) {
+      showError('Approved itinerary with positive total is required before payment.');
+      return;
+    }
+    openRazorpayCheckout({
+      amountInr: totalInr,
+      title: `Book Plan v${itin?.version || 1}`,
+      description: itin?.summary || linkedTrip?.title || 'Group Trip Booking',
+      customerName: activeUser?.full_name || 'Traveler',
+      customerEmail: activeUser?.email || 'traveler@yatra.local',
+      tripId: convDetail.trip_id,
+      itineraryId: targetItinId,
+      purpose: 'ITINERARY_BOOKING',
+      executeBooking: true,
+      onSuccess: async (paymentDetails) => {
+        showNotice(`Payment captured (${paymentDetails.payment_id}) & booking confirmed.`);
+        setPlanSnapshot(await chatApi.getTripPlanSnapshot(convDetail.trip_id).catch(() => null));
+        onRefresh?.(convDetail.trip_id);
+      },
+      onFailure: (err) => {
+        showError(err.description || 'Payment failed.');
+      },
+    });
   }
 
   async function handleEditMessage(messageId, newBody) {
@@ -828,6 +859,7 @@ export default function TripChatHub({
             onProposePlan={handleProposePlan}
             onVotePlan={handleVotePlan}
             onFinalizePlan={handleFinalizePlan}
+            onPayPlan={handlePayAndBookPlan}
           />
         </div>
 
@@ -875,6 +907,7 @@ export default function TripChatHub({
               onProposePlan={handleProposePlan}
               onVotePlan={handleVotePlan}
               onFinalizePlan={handleFinalizePlan}
+              onPayPlan={handlePayAndBookPlan}
               onError={showError}
               onSuccessNotice={showNotice}
               onItinerarySynced={(tid, leg) => {
@@ -934,6 +967,7 @@ export default function TripChatHub({
               onProposePlan={handleProposePlan}
               onVotePlan={handleVotePlan}
               onFinalizePlan={handleFinalizePlan}
+              onPayPlan={handlePayAndBookPlan}
               onError={showError}
               onSuccessNotice={showNotice}
               onItinerarySynced={(tid, leg) => {
