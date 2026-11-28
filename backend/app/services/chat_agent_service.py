@@ -10,7 +10,7 @@ import httpx
 from app.core.config import settings
 from app.core.exceptions import ConflictError, DomainError, NotFoundError
 from app.repositories import chat_repo, chat_task_repo, itinerary_repo
-from app.services import chat_permission_service
+from app.services import chat_permission_service, chat_plan_agent
 
 logger = logging.getLogger("yatra.chat_agent")
 
@@ -182,7 +182,7 @@ def _heuristic_analyze(
                 break
 
     proposed_task = None
-    if is_assignment or is_schedule or (is_risk and leg_kind):
+    if is_assignment or (explicit_invoke and is_schedule) or (is_risk and leg_kind and any(k in lower for k in ("urgent", "asap", "sold out", "blocked"))):
         title = _extract_task_title(text, assignee)
         if not title or title.lower().startswith("this task"):
             title = f"Follow up on {sender_name}'s request"
@@ -206,52 +206,53 @@ def _heuristic_analyze(
             "reminder_at": (due_at - timedelta(hours=12)) if due_at else None,
         }
 
-    # Build concise, helpful reply when appropriate
-    should_reply = explicit_invoke or proposed_task is not None or is_risk or is_decision or is_question
-    if classification == "GENERAL" and not explicit_invoke and len(text.split()) <= 5:
-        should_reply = False
+    # Stay silent on casual chat/questions unless explicitly called or an actionable task/urgent risk is raised
+    is_urgent_risk = is_risk and any(k in lower for k in ("urgent", "asap", "sold out", "blocked", "delayed"))
+    should_reply = explicit_invoke or proposed_task is not None or is_urgent_risk
 
     reply_text = None
     if should_reply:
         if proposed_task:
             who = assignee["full_name"] if assignee else "Unassigned"
             due_part = f" | Due: {due_label}" if due_label else ""
-            kind_part = f" | Plan link: {leg_kind}" if leg_kind else ""
+            kind_part = f" | {leg_kind}" if leg_kind else ""
             reply_text = (
-                f"**Proposed Task Ready for Confirmation**\n"
-                f"I identified an actionable item from {sender_name}: **{proposed_task['title']}** "
-                f"(Assignee: {who} | Priority: {priority}{due_part}{kind_part}). "
-                f"Use **Confirm & Assign** to activate this task without altering confirmed plans automatically."
+                f"**Proposed Task**\n"
+                f"- Task: {proposed_task['title']}\n"
+                f"- Owner: {who} | {priority}{due_part}{kind_part}"
             )
         elif is_risk:
             reply_text = (
-                f"**Schedule & Risk Alert**\n"
-                f"Flagged potential delay or capacity constraint mentioned by {sender_name}. "
-                f"Recommend reviewing open tasks and confirming timed reservations early."
+                f"**Risk Alert**\n"
+                f"- Flagged by {sender_name}: {text[:90]}\n"
+                f"- Next: Review open tasks or hold tickets early"
             )
         elif is_decision:
             reply_text = (
                 f"**Decision Logged**\n"
-                f"Noted the group consensus update from {sender_name}. "
-                f"You can convert this into a formal itinerary vote or confirmed task whenever ready."
+                f"- Update from {sender_name}: {text[:90]}\n"
+                f"- Next: Ask `@copilot send for approval` when ready"
             )
         elif explicit_invoke or is_question:
             if any(k in lower for k in ["budget", "cost", "split", "₹", "inr"]):
                 reply_text = (
-                    f"**Budget & Split Check**\n"
-                    f"Tracking group expenses and per-person budget limits. Mention an assignee or deadline to create a follow-up task, or check the Budget view for exact settlement splits."
+                    f"**Budget Check**\n"
+                    f"- Tracking group expenses and member ceilings.\n"
+                    f"- Ask `@copilot plan status` for total plan cost vs. ceiling."
                 )
             elif any(k in lower for k in ["summary", "summarize", "status", "pending", "tasks"]):
                 open_cnt = len([t for t in existing_tasks if t["status"] in ("PROPOSED", "TODO", "IN_PROGRESS", "BLOCKED")])
                 reply_text = (
-                    f"**Operations Status**\n"
-                    f"There are currently {open_cnt} active or proposed tasks in this conversation. "
-                    f"Click **Summarize Thread** for a full breakdown of decisions, owners, and deadlines."
+                    f"**Status**\n"
+                    f"- Open tasks: {open_cnt}\n"
+                    f"- Use **Summarize Chat** or `@copilot plan status` for details."
                 )
             else:
                 reply_text = (
                     f"**Yatra Copilot**\n"
-                    f"Noted from {sender_name}. Mention a teammate and deadline (for example, \"Assign hotel booking to Arya before Friday\") and I will draft a structured task linked to your trip plan."
+                    f"- Plan: `@copilot plan a trip` (train/car/bus/flight)\n"
+                    f"- Spots/Tickets: `@copilot add <place>` or `hold tickets`\n"
+                    f"- Approval: `@copilot send for approval`"
                 )
 
     summary = f"{classification}: {text[:120]}"
@@ -288,11 +289,15 @@ def _llm_analyze(
     sys_prompt = (
         "You are Yatra Copilot, an AI Operations Agent inside a group travel messaging workspace. "
         "Analyze the latest message in context of the conversation history, members, tasks, and itinerary. "
-        "Rules: Zero emojis. Never mention internal database/software names. Do not fabricate prices or confirm sensitive mutations automatically. "
+        "Rules: Zero emojis. Stay SILENT (should_reply=false, proposed_task=null) for casual conversation, greetings, or general questions between friends. "
+        "NEVER pretend to update, re-evaluate, or modify the trip plan/transport/spots in reply_text, and NEVER create proposed_task for itinerary/transport changes. "
+        "ONLY set should_reply=true when explicitly called (@copilot/@agent), or when a human member is explicitly assigned a real-world task (e.g. 'Assign X to Arya') or an urgent booking blocker occurs. "
+        "Keep reply_text ultra-compact (a bold 1-line title + 1-3 short bullet points with essential facts only, never long paragraphs). "
+        "Never mention internal database/software names. Do not fabricate prices or confirm sensitive mutations automatically. "
         "Return strict JSON with keys: "
         "classification ('GENERAL'|'DECISION'|'ASSIGNMENT'|'INSTRUCTION'|'QUESTION'|'DEADLINE_RISK'), "
         "should_reply (bool), "
-        "reply_text (string or null, concise 1-3 sentences), "
+        "reply_text (string or null, ultra-compact bullets), "
         "summary (string, 1 sentence), "
         "proposed_task (null or object {title, description, assignee_user_id (int|null), priority ('LOW'|'MEDIUM'|'HIGH'|'URGENT'), due_iso (ISO8601|null), leg_kind ('FLIGHT'|'HOTEL'|'ATTRACTION'|'TRANSFER'|'ACTIVITY'|null), est_cost_inr (number)})."
     )
@@ -379,9 +384,21 @@ def process_incoming_message(
     lower = body.lower()
     explicit_invoke = any(tok in lower for tok in ["@copilot", "@agent", "yatra copilot"])
 
+    # Delegate trip-plan orchestration (spots, tickets, full plan, group acceptance)
+    if mode == "ACTIVE" or explicit_invoke:
+        plan_res = chat_plan_agent.handle_plan_message(
+            conversation=conversation,
+            message=message,
+            sender_user_id=sender_user_id,
+            sender_name=sender_name,
+            explicit_invoke=explicit_invoke,
+        )
+        if plan_res is not None:
+            return plan_res
+
     members = chat_repo.list_members(conv_id)
     existing_tasks = chat_task_repo.list_tasks(conv_id)
-    recent = chat_repo.list_messages(conv_id, sender_user_id, limit=12)
+    recent = chat_repo.get_recent_messages(conv_id, limit=12)
     transcript = "\n".join(f"{m['sender_name']}: {m['body']}" for m in recent[-10:])
 
     itinerary_brief = "None"
@@ -415,8 +432,10 @@ def process_incoming_message(
         )
         if isinstance(llm_res, dict) and llm_res.get("classification"):
             pt = llm_res.get("proposed_task")
+            # Ignore LLM-hallucinated tasks unless heuristic detected an explicit assignment or user invoked @copilot
+            allow_task = bool(heuristic.get("proposed_task")) or explicit_invoke
             parsed_pt = None
-            if isinstance(pt, dict) and pt.get("title"):
+            if allow_task and isinstance(pt, dict) and pt.get("title"):
                 raw_due = _parse_iso_dt(pt.get("due_iso"))
                 if raw_due and raw_due < datetime.now(timezone.utc) - timedelta(hours=1):
                     raw_due = None
@@ -502,9 +521,13 @@ def process_incoming_message(
         action_taken=action_taken,
     )
 
-    # In OBSERVE mode, stay silent unless explicitly invoked with @copilot / @agent
+    # Only reply when explicitly invoked, or when an actionable task / urgent risk is created
     agent_msg = None
-    should_post = (mode == "ACTIVE" and analysis.get("should_reply")) or explicit_invoke
+    is_important = bool(created_task) or (
+        analysis.get("classification") == "DEADLINE_RISK"
+        and any(k in lower for k in ("urgent", "asap", "sold out", "blocked", "delayed"))
+    )
+    should_post = (mode == "ACTIVE" and analysis.get("should_reply") and (explicit_invoke or is_important)) or explicit_invoke
     if should_post and analysis.get("reply_text"):
         agent_meta = {
             "classification": analysis["classification"],

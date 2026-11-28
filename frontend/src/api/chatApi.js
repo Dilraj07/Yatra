@@ -213,7 +213,42 @@ export const chatApi = {
   markAllNotificationsRead: () =>
     chatFetch('/api/chat/notifications/read-all', { method: 'POST' }),
 
-  // Users & Trip Itineraries
+  // Users & Trip Itineraries / Plan Agent
   listPlatformUsers: () => chatFetch('/api/auth/users'),
   listTripItineraries: (tripId) => chatFetch(`/api/itineraries/trip/${tripId}`),
+  getTripPlanSnapshot: (tripId) => chatFetch(`/api/itineraries/trip/${tripId}/snapshot`),
+  updateLeg: (legId, payload) =>
+    chatFetch(`/api/itineraries/legs/${legId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteLeg: (legId) =>
+    chatFetch(`/api/itineraries/legs/${legId}`, { method: 'DELETE' }),
+  createSlotHold: (slotId, seats, legId = null) =>
+    chatFetch('/api/inventory/holds', {
+      method: 'POST',
+      body: JSON.stringify({ slot_id: slotId, seats, leg_id: legId }),
+    }),
+  listPlanActions: (conversationId) =>
+    chatFetch(`/api/chat/conversations/${conversationId}/plan-actions`),
+  respondPlanAction: (actionId, payload) =>
+    chatFetch(`/api/chat/plan-actions/${actionId}/respond`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  proposePlanInChat: (conversationId, itineraryId = null) =>
+    chatFetch(`/api/chat/conversations/${conversationId}/plan/propose`, {
+      method: 'POST',
+      body: JSON.stringify({ itinerary_id: itineraryId }),
+    }),
+  votePlanInChat: (conversationId, proposalId, choice) =>
+    chatFetch(`/api/chat/conversations/${conversationId}/plan/vote`, {
+      method: 'POST',
+      body: JSON.stringify({ proposal_id: proposalId, choice }),
+    }),
+  finalizePlanInChat: (conversationId, itineraryId = null) =>
+    chatFetch(`/api/chat/conversations/${conversationId}/plan/finalize`, {
+      method: 'POST',
+      body: JSON.stringify({ itinerary_id: itineraryId }),
+    }),
 };

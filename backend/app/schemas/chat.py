@@ -124,3 +124,25 @@ class TaskAuthorizeRequest(BaseModel):
     schedule_end: Optional[datetime] = None
     leg_kind: Optional[Literal["FLIGHT", "HOTEL", "ATTRACTION", "TRANSFER", "ACTIVITY"]] = None
     est_cost_inr: Optional[float] = Field(default=None, ge=0)
+
+
+class PlanActionRespondRequest(BaseModel):
+    action: Literal["CONFIRM", "REJECT"]
+    span_start: Optional[datetime] = None
+    span_end: Optional[datetime] = None
+    seats: Optional[int] = Field(default=None, ge=1, le=50)
+    hold_tickets: Optional[bool] = None
+    auto_resolve_conflict: bool = True
+
+
+class ChatPlanProposeRequest(BaseModel):
+    itinerary_id: Optional[int] = Field(default=None, gt=0)
+
+
+class ChatPlanVoteRequest(BaseModel):
+    proposal_id: int = Field(gt=0)
+    choice: Literal["APPROVE", "REJECT", "ABSTAIN"]
+
+
+class ChatPlanFinalizeRequest(BaseModel):
+    itinerary_id: Optional[int] = Field(default=None, gt=0)

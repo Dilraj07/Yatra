@@ -87,6 +87,15 @@ def create_proposal(trip_id: int, itinerary_id: int, raised_by: int) -> dict[str
         with get_pg_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
+                    "SELECT proposal_id, trip_id, itinerary_id, status FROM proposal "
+                    "WHERE trip_id = %s AND itinerary_id = %s AND status = 'OPEN' "
+                    "ORDER BY proposal_id DESC LIMIT 1",
+                    (trip_id, itinerary_id),
+                )
+                existing = cur.fetchone()
+                if existing:
+                    return existing
+                cur.execute(
                     "UPDATE itinerary SET status = 'PROPOSED' WHERE itinerary_id = %s AND status = 'DRAFT'",
                     (itinerary_id,),
                 )

@@ -8,8 +8,8 @@ import katex from 'katex';
 export default function LatexText({ text, className = '' }) {
   if (!text) return null;
 
-  // Match $$...$$ (block math) or $...$ (inline math)
-  const mathRegex = /(\$\$[\s\S]*?\$\$|\$[^\$\n]+?\$)/g;
+  // Match $$...$$, \[...\], \(...\), or $...$
+  const mathRegex = /(\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$[^\$\n]+?\$)/g;
 
   const parts = [];
   let lastIndex = 0;
@@ -24,9 +24,14 @@ export default function LatexText({ text, className = '' }) {
     }
 
     const raw = match[0];
-    if (raw.startsWith('$$') && raw.endsWith('$$')) {
+    if ((raw.startsWith('$$') && raw.endsWith('$$')) || (raw.startsWith('\\[') && raw.endsWith('\\]'))) {
       parts.push({
         type: 'block-math',
+        content: raw.slice(2, -2).trim(),
+      });
+    } else if (raw.startsWith('\\(') && raw.endsWith('\\)')) {
+      parts.push({
+        type: 'inline-math',
         content: raw.slice(2, -2).trim(),
       });
     } else if (raw.startsWith('$') && raw.endsWith('$')) {
@@ -47,15 +52,25 @@ export default function LatexText({ text, className = '' }) {
   }
 
   const renderTextSegment = (str, keyPrefix) => {
-    const boldRegex = /(\*\*.*?\*\*)/g;
-    const subParts = str.split(boldRegex);
+    const tokenRegex = /(\*\*.*?\*\*|`[^`]+`)/g;
+    const subParts = str.split(tokenRegex);
 
     return subParts.map((sub, i) => {
-      if (sub.startsWith('**') && sub.endsWith('**')) {
+      if (sub.startsWith('**') && sub.endsWith('**') && sub.length > 4) {
         return (
-          <strong key={`${keyPrefix}-${i}`} className="font-semibold text-black">
+          <strong key={`${keyPrefix}-${i}`} className="font-bold text-black">
             {sub.slice(2, -2)}
           </strong>
+        );
+      }
+      if (sub.startsWith('`') && sub.endsWith('`') && sub.length > 2) {
+        return (
+          <code
+            key={`${keyPrefix}-${i}`}
+            className="px-1.5 py-0.5 rounded bg-black/5 border border-hairline font-mono text-[0.88em] text-black"
+          >
+            {sub.slice(1, -1)}
+          </code>
         );
       }
       return <span key={`${keyPrefix}-${i}`}>{sub}</span>;
@@ -63,7 +78,7 @@ export default function LatexText({ text, className = '' }) {
   };
 
   return (
-    <div className={`latex-container text-xs leading-relaxed text-black/90 ${className}`}>
+    <div className={`latex-container leading-relaxed text-black/90 ${className || 'text-xs'}`}>
       {parts.map((p, idx) => {
         if (p.type === 'block-math') {
           let html = '';

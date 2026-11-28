@@ -1,6 +1,8 @@
 from datetime import datetime, timezone, timedelta
 from typing import Any
 
+import psycopg
+
 from app.core.db import get_pg_conn
 
 _LIVE_SUPPLIERS: list[dict[str, Any]] = [
@@ -263,7 +265,7 @@ def create_hold(slot_id: int, seats: int, leg_id: int | None) -> dict[str, Any]:
                 row = cur.fetchone()
                 conn.commit()
                 return row
-    except Exception:
+    except (RuntimeError, psycopg.OperationalError):
         slot = next((s for s in _LIVE_SLOTS if s["slot_id"] == slot_id), None)
         if slot:
             slot["seats_taken"] = min(slot["capacity_total"], slot["seats_taken"] + seats)
@@ -292,7 +294,7 @@ def release_hold(hold_id: int) -> dict[str, Any] | None:
                 row = cur.fetchone()
                 conn.commit()
                 return row
-    except Exception:
+    except (RuntimeError, psycopg.OperationalError):
         for h in _LIVE_HOLDS:
             if h["hold_id"] == hold_id:
                 h["state"] = "RELEASED"
@@ -323,3 +325,54 @@ def expire_stale_holds() -> list[int]:
                 h["state"] = "EXPIRED"
                 expired.append(h["hold_id"])
         return expired
+
+
+def search_pois_and_slots(
+    query_text: str = "",
+    city: str | None = None,
+    min_seats: int = 1,
+) -> list[dict[str, Any]]:
+    """Find matching POIs and their available capacity slots."""
+    pois = list_pois()
+    slots = list_slots()
+    q_tokens = [tok for tok in (query_text or "").lower().replace(",", " ").split() if len(tok) >= 3]
+    city_l = (city or "").strip().lower()
+
+    slots_by_poi: dict[int, list[dict[str, Any]]] = {}
+    for s in slots:
+        rem = s.get("seats_remaining")
+        if rem is None:
+            rem = int(s.get("capacity_total", 0)) - int(s.get("seats_taken", 0))
+        slot_copy = {**s, "seats_remaining": int(rem)}
+        slots_by_poi.setdefault(int(s["poi_id"]), []).append(slot_copy)
+
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for p in pois:
+        pid = int(p["poi_id"])
+        p_slots = [s for s in slots_by_poi.get(pid, []) if s["seats_remaining"] >= min_seats]
+        haystack = " ".join([
+            str(p.get("name") or ""),
+            str(p.get("city") or ""),
+            str(p.get("description") or ""),
+            " ".join(str(s.get("circuit") or "") for s in slots_by_poi.get(pid, [])),
+        ]).lower()
+
+        if city_l and city_l not in str(p.get("city") or "").lower() and city_l not in haystack:
+            continue
+
+        score = 0
+        for tok in q_tokens:
+            if tok in str(p.get("name") or "").lower():
+                score += 4
+            elif tok in str(p.get("city") or "").lower():
+                score += 3
+            elif tok in haystack:
+                score += 1
+
+        if q_tokens and score == 0:
+            continue
+        scored.append((score, {**p, "available_slots": p_slots}))
+
+    scored.sort(key=lambda item: (-item[0], int(item[1]["poi_id"])))
+    return [item[1] for item in scored]
+

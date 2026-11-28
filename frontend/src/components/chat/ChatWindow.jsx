@@ -8,16 +8,21 @@ import {
   ClipboardList,
   Download,
   Forward,
+  MapPin,
   MessageSquare,
+  PanelLeft,
   Pencil,
   Pin,
   Reply,
   Search,
+  ThumbsDown,
+  ThumbsUp,
   Trash2,
   Users,
   X,
 } from 'lucide-react';
 import { chatApi } from '../../api/chatApi';
+import LatexText from '../LatexText';
 import ChatComposer from './ChatComposer';
 
 function formatClock(iso) {
@@ -43,6 +48,9 @@ export default function ChatWindow({
   members = [],
   messages = [],
   openTaskCount = 0,
+  planSnapshot = null,
+  planActions = [],
+  busyPlanActionId = null,
   currentUserId,
   onlineUserIds = [],
   typingUsers = [],
@@ -58,6 +66,8 @@ export default function ChatWindow({
   onToggleOnlyBookmarked,
   onSetThreadRootId,
   onOpenDrawerTab,
+  showSidebar = true,
+  onToggleSidebar,
   onSendMessage,
   onEditMessage,
   onDeleteMessage,
@@ -66,6 +76,10 @@ export default function ChatWindow({
   onForwardMessage,
   onTypingChange,
   onFocusTask,
+  onRespondPlanAction,
+  onProposePlan,
+  onVotePlan,
+  onFinalizePlan,
 }) {
   const [showSearchBar, setShowSearchBar] = useState(false);
   const [replyTo, setReplyTo] = useState(null);
@@ -89,6 +103,14 @@ export default function ChatWindow({
     () => messages.filter((m) => m.is_pinned && !m.is_deleted),
     [messages]
   );
+  const latestProposalMsgMap = useMemo(() => {
+    const map = {};
+    messages.forEach((m) => {
+      const pid = m.agent_metadata_json?.proposal_id;
+      if (pid) map[Number(pid)] = Number(m.message_id);
+    });
+    return map;
+  }, [messages]);
   const onlineSet = useMemo(() => new Set(onlineUserIds.map(Number)), [onlineUserIds]);
 
   const roleRank = { MEMBER: 1, MODERATOR: 2, ADMIN: 3, OWNER: 4 };
@@ -140,6 +162,16 @@ export default function ChatWindow({
       {/* Clean Minimal Header */}
       <header className="px-4 py-2.5 bg-white border-b border-hairline flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
+          {onToggleSidebar && (
+            <button
+              type="button"
+              onClick={onToggleSidebar}
+              title={showSidebar ? 'Hide group list (wider chat)' : 'Show group list'}
+              className="hidden md:flex p-1.5 rounded-full hover:bg-surface-soft text-black/70 hover:text-black"
+            >
+              <PanelLeft className="w-4 h-4" />
+            </button>
+          )}
           {onBackMobile && (
             <button
               type="button"
@@ -192,6 +224,32 @@ export default function ChatWindow({
           >
             <Search className="w-4 h-4" />
           </button>
+
+          {conversation.trip_id && (
+            <button
+              type="button"
+              onClick={() => onOpenDrawerTab('PLAN')}
+              className={`px-3 py-1.5 rounded-pill text-xs font-semibold flex items-center gap-1.5 border transition-colors ${
+                activeDrawerTab === 'PLAN'
+                  ? 'bg-black text-white border-black'
+                  : 'bg-white text-black border-hairline hover:bg-surface-soft'
+              }`}
+            >
+              <MapPin className="w-3.5 h-3.5" />
+              <span>Plan</span>
+              {planSnapshot?.readiness?.leg_count > 0 && (
+                <span
+                  className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
+                    activeDrawerTab === 'PLAN'
+                      ? 'bg-white text-black'
+                      : 'bg-block-lime text-black'
+                  }`}
+                >
+                  {planSnapshot.readiness.leg_count}
+                </span>
+              )}
+            </button>
+          )}
 
           <button
             type="button"
@@ -417,14 +475,15 @@ export default function ChatWindow({
                           </button>
                         </div>
                       </div>
-                    ) : (
-                      <p
-                        className={`text-sm whitespace-pre-wrap break-words leading-relaxed ${
-                          msg.is_deleted ? 'italic opacity-65' : ''
-                        }`}
-                      >
+                    ) : msg.is_deleted ? (
+                      <p className="text-sm whitespace-pre-wrap break-words leading-relaxed italic opacity-65">
                         {msg.body}
                       </p>
+                    ) : (
+                      <LatexText
+                        text={msg.body}
+                        className="text-sm break-words leading-relaxed"
+                      />
                     )}
 
                     {Array.isArray(msg.attachments_json) &&
@@ -481,6 +540,171 @@ export default function ChatWindow({
                         ))}
                       </div>
                     )}
+
+                    {/* Inline Plan Action Card (Spot / Ticket / Approval Mutation) */}
+                    {isAgent &&
+                      (() => {
+                        const meta = msg.agent_metadata_json || {};
+                        const pa =
+                          msg.linked_plan_action ||
+                          (meta.plan_action_id
+                            ? planActions.find((a) => Number(a.action_id) === Number(meta.plan_action_id))
+                            : null);
+                        if (!pa) return null;
+                        const isPending = pa.status === 'PENDING_CONFIRMATION';
+                        const isBusy = Number(busyPlanActionId) === Number(pa.action_id);
+                        return (
+                          <div className="mt-2 p-2.5 rounded-xl border border-hairline bg-white space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-pill bg-surface-soft border border-hairline">
+                                {pa.action_type.replace('_', ' ')}
+                              </span>
+                              <span
+                                className={`text-[10px] font-bold px-2 py-0.5 rounded-pill border ${
+                                  pa.status === 'APPLIED'
+                                    ? 'bg-block-lime border-hairline text-black'
+                                    : pa.status === 'REJECTED'
+                                    ? 'bg-surface-soft border-hairline text-black/50 line-through'
+                                    : 'bg-white border-black text-black'
+                                }`}
+                              >
+                                {pa.status === 'PENDING_CONFIRMATION' ? 'Awaiting Confirm' : pa.status}
+                              </span>
+                            </div>
+                            {isPending && (
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => onRespondPlanAction?.(pa.action_id, 'CONFIRM')}
+                                  className="px-3 py-1 rounded-pill bg-black text-white text-[11px] font-semibold hover:bg-black/85 disabled:opacity-50"
+                                >
+                                  {isBusy ? 'Applying...' : 'Confirm & Apply'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => onRespondPlanAction?.(pa.action_id, 'REJECT')}
+                                  className="px-2.5 py-1 rounded-pill border border-hairline text-[11px] text-black/70 hover:text-black"
+                                >
+                                  Dismiss
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
+
+                    {/* Inline Group Acceptance / Draft Plan Card */}
+                    {isAgent &&
+                      (() => {
+                        const meta = msg.agent_metadata_json || {};
+                        if (meta.plan_action_id) return null;
+                        if (meta.proposal_id) {
+                          // Only show the interactive approval card on the latest message for this proposal
+                          if (latestProposalMsgMap[Number(meta.proposal_id)] !== Number(msg.message_id)) {
+                            return null;
+                          }
+                          const prop =
+                            (planSnapshot?.proposals || []).find(
+                              (p) => Number(p.proposal_id) === Number(meta.proposal_id)
+                            ) || planSnapshot?.active_proposal;
+                          const r = planSnapshot?.readiness || {};
+                          const memberCnt = r.member_count || members.length || 1;
+                          const appCnt = prop ? prop.approve_count ?? r.approve_count ?? 0 : r.approve_count ?? 0;
+                          const votes = prop?.votes || [];
+                          const myVote = votes.find((v) => Number(v.user_id) === Number(currentUserId))?.choice;
+                          const allAccepted = r.all_members_accepted || (appCnt >= memberCnt && (r.reject_count || 0) === 0);
+                          const isApproved = r.itinerary_status === 'APPROVED' || r.itinerary_status === 'CONFIRMED';
+                          return (
+                            <div className="mt-2 p-2.5 rounded-xl border border-hairline bg-white space-y-2">
+                              <div className="flex items-center justify-between text-[11px] font-semibold text-black">
+                                <span>Group Acceptance ({appCnt}/{memberCnt})</span>
+                                <span className="text-[10px] text-black/60">
+                                  {isApproved ? 'APPROVED' : allAccepted ? 'Ready to confirm' : 'All members needed'}
+                                </span>
+                              </div>
+                              {(votes.length > 0 || members.length > 0) && (
+                                <div className="flex flex-wrap gap-1">
+                                  {members.map((m) => {
+                                    const v = votes.find((vt) => Number(vt.user_id) === Number(m.user_id));
+                                    return (
+                                      <span
+                                        key={m.user_id}
+                                        className={`px-2 py-0.5 rounded-pill text-[10px] font-semibold border ${
+                                          v?.choice === 'APPROVE'
+                                            ? 'bg-block-lime/60 border-hairline text-black'
+                                            : v?.choice === 'REJECT'
+                                            ? 'bg-rose-50 border-rose-200 text-rose-700'
+                                            : 'bg-surface-soft border-hairline text-black/55'
+                                        }`}
+                                      >
+                                        {m.full_name?.split(' ')[0]}: {v ? (v.choice === 'APPROVE' ? 'OK' : v.choice) : 'Pending'}
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                              {!isApproved && (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={myVote === 'APPROVE'}
+                                    onClick={() => onVotePlan?.(meta.proposal_id, 'APPROVE')}
+                                    className={`px-2.5 py-1 rounded-pill text-[11px] font-semibold flex items-center gap-1 ${
+                                      myVote === 'APPROVE'
+                                        ? 'bg-block-lime text-black border border-hairline cursor-default'
+                                        : 'bg-black text-white hover:bg-black/85'
+                                    }`}
+                                  >
+                                    <ThumbsUp className="w-3 h-3" />
+                                    <span>{myVote === 'APPROVE' ? 'Approved' : 'Approve'}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={myVote === 'REJECT'}
+                                    onClick={() => onVotePlan?.(meta.proposal_id, 'REJECT')}
+                                    className="px-2.5 py-1 rounded-pill border border-hairline text-[11px] font-semibold text-black/75 hover:text-black flex items-center gap-1 disabled:opacity-50"
+                                  >
+                                    <ThumbsDown className="w-3 h-3" />
+                                    <span>{myVote === 'REJECT' ? 'Rejected' : 'Reject'}</span>
+                                  </button>
+                                  {allAccepted && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onFinalizePlan?.(meta.itinerary_id)}
+                                      className="px-2.5 py-1 rounded-pill bg-block-lime border border-hairline text-[11px] font-bold text-black ml-auto"
+                                    >
+                                      Confirm Plan
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        }
+                        if (meta.classification === 'PLAN_DRAFT' && meta.itinerary_id) {
+                          return (
+                            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => onOpenDrawerTab('PLAN')}
+                                className="px-2.5 py-1 rounded-pill bg-white border border-hairline text-[11px] font-semibold hover:bg-surface-soft"
+                              >
+                                View Plan
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onProposePlan?.(meta.itinerary_id)}
+                                className="px-2.5 py-1 rounded-pill bg-black text-white text-[11px] font-semibold"
+                              >
+                                Send for Approval
+                              </button>
+                            </div>
+                          );
+                        }
+                        return null;
+                      })()}
 
                     <div className="mt-1.5 flex items-center justify-between gap-3 text-[10px] text-black/50">
                       <div className="flex items-center gap-1.5">

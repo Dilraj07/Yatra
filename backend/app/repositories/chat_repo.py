@@ -686,6 +686,24 @@ def _enrich_messages(cur, rows: list[dict[str, Any]], viewer_user_id: int) -> li
     for t in cur.fetchall():
         tasks_by_msg.setdefault(t["source_message_id"], []).append(t)
 
+    # Linked plan actions (spots, tickets, proposals)
+    actions_by_id: dict[int, dict[str, Any]] = {}
+    action_ids = [
+        int(r["agent_metadata_json"]["plan_action_id"])
+        for r in rows
+        if isinstance(r.get("agent_metadata_json"), dict) and r["agent_metadata_json"].get("plan_action_id")
+    ]
+    if action_ids:
+        cur.execute(
+            "SELECT a.*, p.name AS poi_name, cs.circuit AS slot_circuit, cs.price_inr AS slot_price_inr "
+            "FROM chat_plan_action a "
+            "LEFT JOIN poi p ON p.poi_id = a.poi_id "
+            "LEFT JOIN capacity_slot cs ON cs.slot_id = a.slot_id "
+            "WHERE a.action_id = ANY(%s)",
+            (action_ids,),
+        )
+        actions_by_id = {int(a["action_id"]): a for a in cur.fetchall()}
+
     for row in rows:
         mid = row["message_id"]
         row["id"] = str(mid)
@@ -714,7 +732,11 @@ def _enrich_messages(cur, rows: list[dict[str, Any]], viewer_user_id: int) -> li
         row["is_bookmarked"] = mid in bookmark_set
         row["thread_reply_count"] = thread_counts.get(mid, 0)
         row["linked_tasks"] = tasks_by_msg.get(mid, [])
+        row["linked_plan_action"] = None
         if row.get("agent_metadata_json") and isinstance(row["agent_metadata_json"], dict):
+            paid = row["agent_metadata_json"].get("plan_action_id")
+            if paid and int(paid) in actions_by_id:
+                row["linked_plan_action"] = actions_by_id[int(paid)]
             if "plan_summary" in row["agent_metadata_json"]:
                 row["plan_summary"] = row["agent_metadata_json"]["plan_summary"]
     return rows
@@ -767,6 +789,26 @@ def list_messages(
             )
             rows = cur.fetchall()
             return _enrich_messages(cur, rows, viewer_user_id)
+
+
+def get_recent_messages(conversation_id: int, limit: int = 10) -> list[dict[str, Any]]:
+    """Return the most recent `limit` non-deleted messages in chronological order."""
+    with get_pg_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT message_id, conversation_id, sender_id, sender_name, sender_type,
+                       message_type, body, reply_to_message_id, agent_metadata_json, created_at
+                FROM chat_message
+                WHERE conversation_id = %s AND is_deleted = FALSE
+                ORDER BY message_id DESC
+                LIMIT %s
+                """,
+                (conversation_id, limit),
+            )
+            rows = cur.fetchall()
+            rows.reverse()
+            return rows
 
 
 def get_message(message_id: int, viewer_user_id: int = 0) -> dict[str, Any] | None:

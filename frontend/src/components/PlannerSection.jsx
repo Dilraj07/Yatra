@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Sparkles, CalendarClock } from 'lucide-react';
+import { Sparkles, CalendarClock, Trash2 } from 'lucide-react';
 import { apiRequest } from '../api/client';
 
 export default function PlannerSection({ activeTripId, tripDetail, itineraries, onRefresh, notify }) {
@@ -65,6 +65,16 @@ export default function PlannerSection({ activeTripId, tripDetail, itineraries, 
     }
   }
 
+  async function handleRemoveLeg(legId) {
+    try {
+      await apiRequest(`/api/itineraries/legs/${legId}`, { method: 'DELETE' });
+      notify('success', 'Removed stop from itinerary.');
+      onRefresh(activeTripId);
+    } catch (err) {
+      notify('error', err.message, err.pgDetail);
+    }
+  }
+
   return (
     <div className="color-block bg-block-lilac space-y-6">
       <div>
@@ -107,7 +117,19 @@ export default function PlannerSection({ activeTripId, tripDetail, itineraries, 
                         {new Date(leg.span_start).toLocaleString()} → {new Date(leg.span_end).toLocaleTimeString()}
                       </div>
                     </div>
-                    <span className="font-mono font-medium">₹{Number(leg.est_cost_inr).toLocaleString()}</span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="font-mono font-medium">₹{Number(leg.est_cost_inr).toLocaleString()}</span>
+                      {it.status !== 'CONFIRMED' && (
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveLeg(leg.leg_id)}
+                          title="Remove from itinerary"
+                          className="p-1 text-black/40 hover:text-rose-600"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ))}
               </div>

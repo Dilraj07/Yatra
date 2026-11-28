@@ -55,8 +55,12 @@ export default function TripChatHub({
   const [threadRootId, setThreadRootId] = useState(null);
 
   const [drawerTab, setDrawerTab] = useState(null);
+  const [showSidebar, setShowSidebar] = useState(true);
   const [newTaskTrigger, setNewTaskTrigger] = useState(0);
   const [focusedTaskId, setFocusedTaskId] = useState(null);
+  const [planSnapshot, setPlanSnapshot] = useState(null);
+  const [planActions, setPlanActions] = useState([]);
+  const [busyPlanActionId, setBusyPlanActionId] = useState(null);
   const [showNewModal, setShowNewModal] = useState(false);
   const [showInvitesModal, setShowInvitesModal] = useState(false);
   const [forwardMsg, setForwardMsg] = useState(null);
@@ -168,6 +172,20 @@ export default function TripChatHub({
       const loadedMsgs = msgRes.messages || [];
       setMessages(loadedMsgs);
       setTasks(taskRes.tasks || []);
+
+      if (detailRes.conversation?.trip_id) {
+        const tId = Number(detailRes.conversation.trip_id);
+        Promise.all([
+          chatApi.getTripPlanSnapshot(tId).catch(() => null),
+          chatApi.listPlanActions(convId).catch(() => ({ plan_actions: [] })),
+        ]).then(([snap, acts]) => {
+          if (snap) setPlanSnapshot(snap);
+          setPlanActions(acts?.plan_actions || []);
+        });
+      } else {
+        setPlanSnapshot(null);
+        setPlanActions([]);
+      }
 
       if (loadedMsgs.length > 0 && !searchQuery && !onlyPinned && !onlyBookmarked) {
         const latestId = loadedMsgs[loadedMsgs.length - 1].message_id;
@@ -348,6 +366,22 @@ export default function TripChatHub({
           return;
         }
 
+        if ((event === 'plan_action_new' || event === 'plan_action_updated') && isCurrent) {
+          chatApi.listPlanActions(cid).then((r) => setPlanActions(r.plan_actions || [])).catch(() => {});
+          if (data.plan_action?.trip_id) {
+            chatApi.getTripPlanSnapshot(data.plan_action.trip_id).then(setPlanSnapshot).catch(() => {});
+          }
+          return;
+        }
+
+        if (event === 'proposal_updated' || event === 'hold_updated') {
+          if (data.trip_id) {
+            chatApi.getTripPlanSnapshot(data.trip_id).then(setPlanSnapshot).catch(() => {});
+            onRefreshRef.current?.(data.trip_id);
+          }
+          return;
+        }
+
         if (
           event === 'conversation_updated' ||
           event === 'membership_updated' ||
@@ -379,6 +413,7 @@ export default function TripChatHub({
         }
 
         if (event === 'itinerary_updated' && data.trip_id) {
+          chatApi.getTripPlanSnapshot(data.trip_id).then(setPlanSnapshot).catch(() => {});
           onItinerarySyncedRef.current?.(data.trip_id, data.leg);
           onRefreshRef.current?.(data.trip_id);
         }
@@ -477,7 +512,93 @@ export default function TripChatHub({
     if (res.proposed_task) {
       chatApi.listTasks(activeConvId).then((r) => setTasks(r.tasks || [])).catch(() => {});
     }
+    if (res.plan_action) {
+      chatApi.listPlanActions(activeConvId).then((r) => setPlanActions(r.plan_actions || [])).catch(() => {});
+    }
+    if (convDetail?.trip_id) {
+      chatApi.getTripPlanSnapshot(convDetail.trip_id).then(setPlanSnapshot).catch(() => {});
+      onRefresh?.(convDetail.trip_id);
+    }
     chatApi.listConversations().then((r) => setConversations(r.conversations || [])).catch(() => {});
+  }
+
+  async function handleRespondPlanAction(actionId, action) {
+    if (!activeConvId) return;
+    setBusyPlanActionId(actionId);
+    try {
+      const res = await chatApi.respondPlanAction(actionId, { action });
+      await chatApi.listPlanActions(activeConvId).then((r) => setPlanActions(r.plan_actions || []));
+      if (convDetail?.trip_id) {
+        const snap = await chatApi.getTripPlanSnapshot(convDetail.trip_id);
+        setPlanSnapshot(snap);
+        onRefresh?.(convDetail.trip_id);
+      }
+      if (res?.created_leg) {
+        onItinerarySynced?.(convDetail?.trip_id, res.created_leg);
+      }
+      showNotice(action === 'CONFIRM' ? 'Plan updated.' : 'Proposal dismissed.');
+    } catch (err) {
+      showError(err.message);
+    } finally {
+      setBusyPlanActionId(null);
+    }
+  }
+
+  async function handleProposePlan(itineraryId = null) {
+    if (!activeConvId) return;
+    try {
+      const res = await chatApi.proposePlanInChat(activeConvId, itineraryId);
+      if (res?.agent_message) {
+        setMessages((prev) =>
+          prev.some((m) => m.message_id === res.agent_message.message_id) ? prev : [...prev, res.agent_message]
+        );
+      }
+      if (convDetail?.trip_id) {
+        setPlanSnapshot(await chatApi.getTripPlanSnapshot(convDetail.trip_id));
+        onRefresh?.(convDetail.trip_id);
+      }
+      showNotice('Sent for group approval.');
+    } catch (err) {
+      showError(err.message);
+    }
+  }
+
+  async function handleVotePlan(proposalId, choice) {
+    if (!activeConvId) return;
+    try {
+      const res = await chatApi.votePlanInChat(activeConvId, proposalId, choice);
+      if (res?.agent_message) {
+        setMessages((prev) =>
+          prev.some((m) => m.message_id === res.agent_message.message_id) ? prev : [...prev, res.agent_message]
+        );
+      }
+      if (convDetail?.trip_id) {
+        setPlanSnapshot(await chatApi.getTripPlanSnapshot(convDetail.trip_id));
+        onRefresh?.(convDetail.trip_id);
+      }
+      showNotice(`Vote recorded: ${choice}`);
+    } catch (err) {
+      showError(err.message);
+    }
+  }
+
+  async function handleFinalizePlan(itineraryId = null) {
+    if (!activeConvId) return;
+    try {
+      const res = await chatApi.finalizePlanInChat(activeConvId, itineraryId);
+      if (res?.agent_message) {
+        setMessages((prev) =>
+          prev.some((m) => m.message_id === res.agent_message.message_id) ? prev : [...prev, res.agent_message]
+        );
+      }
+      if (convDetail?.trip_id) {
+        setPlanSnapshot(await chatApi.getTripPlanSnapshot(convDetail.trip_id));
+        onRefresh?.(convDetail.trip_id);
+      }
+      showNotice('Plan approved by all members.');
+    } catch (err) {
+      showError(err.message);
+    }
   }
 
   async function handleEditMessage(messageId, newBody) {
@@ -558,7 +679,7 @@ export default function TripChatHub({
     <div className="space-y-3">
       {/* Contextual Action Bar aligned to the active conversation */}
       {convDetail && (
-        <div className="px-4 py-2 bg-block-lime border border-hairline rounded-2xl flex flex-wrap items-center justify-between gap-2">
+        <div className="px-3.5 py-1.5 bg-block-lime border border-hairline rounded-xl flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2 min-w-0 text-xs text-black">
             {linkedTrip ? (
               <>
@@ -650,9 +771,9 @@ export default function TripChatHub({
         </div>
       )}
 
-      <div className="bg-white border border-hairline rounded-2xl overflow-hidden flex h-[calc(100vh-230px)] min-h-[540px] max-h-[820px]">
+      <div className="bg-white border border-hairline rounded-2xl overflow-hidden flex h-[calc(100vh-165px)] min-h-[580px]">
         {/* Left: Conversation List */}
-        <div className={`${mobileShowChat ? 'hidden md:flex' : 'flex'} w-full md:w-auto h-full`}>
+        <div className={`${mobileShowChat ? 'hidden' : 'flex'} ${showSidebar ? 'md:flex' : 'md:hidden'} w-full md:w-auto h-full`}>
           <ConversationSidebar
             conversations={conversations}
             activeConversationId={activeConvId}
@@ -670,6 +791,9 @@ export default function TripChatHub({
             members={members}
             messages={messages}
             openTaskCount={openTaskCount}
+            planSnapshot={planSnapshot}
+            planActions={planActions}
+            busyPlanActionId={busyPlanActionId}
             currentUserId={currentUserId}
             onlineUserIds={onlineUserIds}
             typingUsers={activeTypingNames}
@@ -685,6 +809,8 @@ export default function TripChatHub({
             onToggleOnlyBookmarked={() => setOnlyBookmarked((v) => !v)}
             onSetThreadRootId={setThreadRootId}
             onOpenDrawerTab={(tab) => setDrawerTab((prev) => (prev === tab ? null : tab))}
+            showSidebar={showSidebar}
+            onToggleSidebar={() => setShowSidebar((s) => !s)}
             onSendMessage={handleSendMessage}
             onEditMessage={handleEditMessage}
             onDeleteMessage={handleDeleteMessage}
@@ -698,10 +824,14 @@ export default function TripChatHub({
               setFocusedTaskId(taskId);
               setDrawerTab('TASKS');
             }}
+            onRespondPlanAction={handleRespondPlanAction}
+            onProposePlan={handleProposePlan}
+            onVotePlan={handleVotePlan}
+            onFinalizePlan={handleFinalizePlan}
           />
         </div>
 
-        {/* Right: Tasks or Group Panel (opens on demand) */}
+        {/* Right: Plan, Tasks or Group Panel (opens on demand) */}
         {drawerTab && convDetail && (
           <div className="hidden lg:flex h-full">
             <ContextDrawer
@@ -711,6 +841,9 @@ export default function TripChatHub({
               members={members}
               myMembership={myMembership}
               tasks={tasks}
+              planSnapshot={planSnapshot}
+              planActions={planActions}
+              busyPlanActionId={busyPlanActionId}
               groupInvitations={groupInvitations}
               platformUsers={platformUsers}
               onlineUserIds={onlineUserIds}
@@ -737,6 +870,11 @@ export default function TripChatHub({
                   .listGroupInvitations(activeConvId)
                   .then((r) => setGroupInvitations(r.invitations || []))
               }
+              onSendCopilotPrompt={(text) => handleSendMessage({ body: text, mentions: [], attachments: [] })}
+              onRespondPlanAction={handleRespondPlanAction}
+              onProposePlan={handleProposePlan}
+              onVotePlan={handleVotePlan}
+              onFinalizePlan={handleFinalizePlan}
               onError={showError}
               onSuccessNotice={showNotice}
               onItinerarySynced={(tid, leg) => {
@@ -759,6 +897,9 @@ export default function TripChatHub({
               members={members}
               myMembership={myMembership}
               tasks={tasks}
+              planSnapshot={planSnapshot}
+              planActions={planActions}
+              busyPlanActionId={busyPlanActionId}
               groupInvitations={groupInvitations}
               platformUsers={platformUsers}
               onlineUserIds={onlineUserIds}
@@ -788,6 +929,11 @@ export default function TripChatHub({
                   .listGroupInvitations(activeConvId)
                   .then((r) => setGroupInvitations(r.invitations || []))
               }
+              onSendCopilotPrompt={(text) => handleSendMessage({ body: text, mentions: [], attachments: [] })}
+              onRespondPlanAction={handleRespondPlanAction}
+              onProposePlan={handleProposePlan}
+              onVotePlan={handleVotePlan}
+              onFinalizePlan={handleFinalizePlan}
               onError={showError}
               onSuccessNotice={showNotice}
               onItinerarySynced={(tid, leg) => {

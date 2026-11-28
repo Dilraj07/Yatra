@@ -6,8 +6,12 @@ import {
   Copy,
   KeyRound,
   LogOut,
+  MapPin,
   Plus,
   Sparkles,
+  ThumbsDown,
+  ThumbsUp,
+  Ticket,
   Trash2,
   UserPlus,
   X,
@@ -36,12 +40,15 @@ function formatDateTimeShort(iso) {
 }
 
 export default function ContextDrawer({
-  activeTab, // 'TASKS' | 'INFO' | null
+  activeTab, // 'PLAN' | 'TASKS' | 'INFO' | null
   newTaskTrigger = 0,
   conversation,
   members = [],
   myMembership,
   tasks = [],
+  planSnapshot = null,
+  planActions = [],
+  busyPlanActionId = null,
   groupInvitations = [],
   platformUsers = [],
   onlineUserIds = [],
@@ -52,6 +59,11 @@ export default function ContextDrawer({
   onRefreshConversation,
   onRefreshTasks,
   onRefreshInvitations,
+  onSendCopilotPrompt,
+  onRespondPlanAction,
+  onProposePlan,
+  onVotePlan,
+  onFinalizePlan,
   onError,
   onSuccessNotice,
   onItinerarySynced,
@@ -75,6 +87,8 @@ export default function ContextDrawer({
   const [addUserId, setAddUserId] = useState('');
   const [copiedCode, setCopiedCode] = useState('');
   const [summarizing, setSummarizing] = useState(false);
+  const [planPrompt, setPlanPrompt] = useState('');
+  const [planBusy, setPlanBusy] = useState(false);
 
   useEffect(() => {
     if (conversation) {
@@ -282,11 +296,12 @@ export default function ContextDrawer({
   }
 
   return (
-    <aside className="w-full lg:w-88 border-l border-hairline bg-white flex flex-col h-full shrink-0 overflow-hidden">
+    <aside className="w-full lg:w-80 border-l border-hairline bg-white flex flex-col h-full shrink-0 overflow-hidden">
       {/* Drawer Header Tabs */}
       <div className="px-3 py-2.5 border-b border-hairline flex items-center justify-between bg-surface-soft/50 shrink-0">
         <div className="flex items-center gap-1">
           {[
+            ...(conversation.trip_id ? [{ id: 'PLAN', label: 'Plan' }] : []),
             { id: 'TASKS', label: openTasksCount > 0 ? `Tasks (${openTasksCount})` : 'Tasks' },
             { id: 'INFO', label: 'Group' },
           ].map((tab) => (
@@ -315,6 +330,291 @@ export default function ContextDrawer({
 
       {/* Drawer Content */}
       <div className="flex-1 overflow-y-auto p-4 space-y-4">
+        {normalizedTab === 'PLAN' && conversation.trip_id && (
+          <>
+            {(() => {
+              const r = planSnapshot?.readiness || {};
+              const itin = planSnapshot?.active_itinerary;
+              const legs = itin?.legs || [];
+              const holds = planSnapshot?.holds || [];
+              const prop = planSnapshot?.active_proposal;
+              const heldLegIds = new Set(
+                holds.filter((h) => h.state === 'HELD' || h.state === 'CONFIRMED').map((h) => Number(h.leg_id))
+              );
+              const pendingActions = planActions.filter((a) => a.status === 'PENDING_CONFIRMATION');
+
+              async function sendPrompt(text) {
+                if (!text.trim() || !onSendCopilotPrompt) return;
+                setPlanBusy(true);
+                try {
+                  await onSendCopilotPrompt(text.trim());
+                  setPlanPrompt('');
+                } catch (err) {
+                  onError?.(err.message);
+                } finally {
+                  setPlanBusy(false);
+                }
+              }
+
+              async function handleRemoveLeg(legId) {
+                try {
+                  await chatApi.deleteLeg(legId);
+                  await onRefreshConversation?.();
+                  onItinerarySynced?.(conversation.trip_id, null);
+                  onSuccessNotice?.('Removed from plan.');
+                } catch (err) {
+                  onError?.(err.message);
+                }
+              }
+
+              async function handleHoldLegTickets(leg) {
+                if (!leg.slot_id) return;
+                try {
+                  await chatApi.createSlotHold(leg.slot_id, Math.max(1, members.length), leg.leg_id);
+                  await onRefreshConversation?.();
+                  onItinerarySynced?.(conversation.trip_id, null);
+                  onSuccessNotice?.('Tickets held.');
+                } catch (err) {
+                  onError?.(err.message);
+                }
+              }
+
+              return (
+                <>
+                  {/* Readiness Summary */}
+                  <div className="p-3 bg-block-lime/60 border border-hairline rounded-xl space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-black">
+                        {itin ? `Plan v${itin.version} · ${itin.status}` : 'No Plan Yet'}
+                      </span>
+                      <span className="text-[11px] font-mono font-bold text-black">
+                        INR {Number(r.total_cost_inr || 0).toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1 text-center text-[10px] font-semibold">
+                      {[
+                        { label: 'Draft', ok: r.has_itinerary },
+                        { label: `Spots (${r.leg_count || 0})`, ok: (r.leg_count || 0) > 0 },
+                        { label: `Tickets (${r.active_holds_count || 0})`, ok: (r.active_holds_count || 0) > 0 },
+                        { label: `Votes (${r.approve_count || 0}/${r.member_count || 0})`, ok: r.all_members_accepted },
+                      ].map((step) => (
+                        <div
+                          key={step.label}
+                          className={`py-1 px-1 rounded-lg border ${
+                            step.ok ? 'bg-black text-white border-black' : 'bg-white text-black/60 border-hairline'
+                          }`}
+                        >
+                          {step.label}
+                        </div>
+                      ))}
+                    </div>
+                    {r.next_step && <p className="text-[11px] text-black/75">{r.next_step}</p>}
+                  </div>
+
+                  {/* Quick Copilot Plan Bar */}
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const raw = planPrompt.trim();
+                      if (!raw) return;
+                      sendPrompt(raw.toLowerCase().includes('@copilot') ? raw : `@copilot ${raw}`);
+                    }}
+                    className="space-y-2"
+                  >
+                    <div className="flex gap-1.5">
+                      <input
+                        type="text"
+                        value={planPrompt}
+                        onChange={(e) => setPlanPrompt(e.target.value)}
+                        placeholder="Ask Copilot (add spot, train, tickets...)"
+                        className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-white border border-hairline rounded-lg focus:outline-none focus:border-black"
+                      />
+                      <button
+                        type="submit"
+                        disabled={planBusy || !planPrompt.trim()}
+                        className="px-3 py-1.5 rounded-pill bg-black text-white text-xs font-semibold disabled:opacity-40 shrink-0"
+                      >
+                        Go
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {[
+                        { label: 'Plan Trip', cmd: '@copilot plan a trip by train' },
+                        { label: 'Status', cmd: '@copilot plan status' },
+                        { label: 'Send Vote', cmd: '@copilot send for approval' },
+                      ].map((q) => (
+                        <button
+                          key={q.label}
+                          type="button"
+                          disabled={planBusy}
+                          onClick={() => sendPrompt(q.cmd)}
+                          className="px-2.5 py-0.5 rounded-pill bg-surface-soft hover:bg-hairline border border-hairline text-[10px] font-semibold"
+                        >
+                          {q.label}
+                        </button>
+                      ))}
+                    </div>
+                  </form>
+
+                  {/* Pending Plan Action Confirmations */}
+                  {pendingActions.length > 0 && (
+                    <div className="space-y-2">
+                      <h4 className="text-xs font-bold text-black">Pending Actions ({pendingActions.length})</h4>
+                      {pendingActions.map((pa) => (
+                        <div key={pa.action_id} className="p-2.5 rounded-xl border border-black bg-white space-y-1.5">
+                          <p className="text-xs font-bold text-black">{pa.title}</p>
+                          {pa.summary && <p className="text-[11px] text-black/60">{pa.summary}</p>}
+                          <div className="flex gap-1.5 pt-1">
+                            <button
+                              type="button"
+                              disabled={Number(busyPlanActionId) === Number(pa.action_id)}
+                              onClick={() => onRespondPlanAction?.(pa.action_id, 'CONFIRM')}
+                              className="px-3 py-1 rounded-pill bg-black text-white text-[11px] font-semibold"
+                            >
+                              Confirm & Apply
+                            </button>
+                            <button
+                              type="button"
+                              disabled={Number(busyPlanActionId) === Number(pa.action_id)}
+                              onClick={() => onRespondPlanAction?.(pa.action_id, 'REJECT')}
+                              className="px-2.5 py-1 rounded-pill border border-hairline text-[11px] text-black/70"
+                            >
+                              Dismiss
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Itinerary Spots & Tickets */}
+                  <div className="space-y-2">
+                    <h4 className="text-xs font-bold text-black flex items-center gap-1.5">
+                      <MapPin className="w-3.5 h-3.5" />
+                      <span>Spots & Stops ({legs.length})</span>
+                    </h4>
+                    {legs.length === 0 ? (
+                      <p className="py-4 text-center text-xs text-black/50 border border-dashed border-hairline rounded-xl">
+                        No spots yet. Try <strong>Plan Trip</strong> above.
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {legs.map((leg) => (
+                          <div key={leg.leg_id} className="p-2.5 rounded-xl border border-hairline bg-surface-soft/50 space-y-1">
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-black text-white mr-1.5">
+                                  {leg.kind}
+                                </span>
+                                <span className="text-xs font-semibold text-black">{leg.title}</span>
+                              </div>
+                              {itin?.status !== 'CONFIRMED' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveLeg(leg.leg_id)}
+                                  title="Remove from plan"
+                                  className="p-1 text-black/40 hover:text-red-600 shrink-0"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                            <div className="flex items-center justify-between text-[11px] text-black/60">
+                              <span>{formatDateTimeShort(leg.span_start)}</span>
+                              <span className="font-mono font-semibold text-black">
+                                INR {Number(leg.est_cost_inr || 0).toLocaleString()}
+                              </span>
+                            </div>
+                            {heldLegIds.has(Number(leg.leg_id)) ? (
+                              <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-pill bg-block-lime border border-hairline text-[10px] font-semibold text-black">
+                                <Ticket className="w-3 h-3" />
+                                <span>Tickets Held</span>
+                              </div>
+                            ) : (
+                              leg.slot_id &&
+                              itin?.status !== 'CONFIRMED' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleHoldLegTickets(leg)}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-pill bg-white hover:bg-block-lime border border-hairline text-[10px] font-semibold text-black"
+                                >
+                                  <Ticket className="w-3 h-3" />
+                                  <span>Hold {Math.max(1, members.length)} Tickets</span>
+                                </button>
+                              )
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Group Acceptance (All Members Required) */}
+                  {itin && (
+                    <div className="p-3 rounded-xl border border-hairline bg-surface-soft space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-black">Group Acceptance</span>
+                        <span className="text-[11px] font-semibold text-black">
+                          {r.approve_count || 0}/{r.member_count || 0} accepted
+                        </span>
+                      </div>
+                      {!prop ? (
+                        <button
+                          type="button"
+                          onClick={() => onProposePlan?.(itin.itinerary_id)}
+                          className="w-full py-1.5 rounded-pill bg-black text-white text-xs font-semibold"
+                        >
+                          Start Group Acceptance Vote
+                        </button>
+                      ) : (
+                        <>
+                          <div className="space-y-1">
+                            {(prop.votes || []).map((v) => (
+                              <div key={v.user_id} className="flex items-center justify-between text-[11px]">
+                                <span className="text-black/80">{v.full_name}</span>
+                                <span className="font-bold text-black">{v.choice}</span>
+                              </div>
+                            ))}
+                          </div>
+                          {itin.status !== 'APPROVED' && itin.status !== 'CONFIRMED' && (
+                            <div className="flex flex-wrap gap-1.5 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => onVotePlan?.(prop.proposal_id, 'APPROVE')}
+                                className="px-3 py-1 rounded-pill bg-black text-white text-[11px] font-semibold flex items-center gap-1"
+                              >
+                                <ThumbsUp className="w-3 h-3" />
+                                <span>Approve</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onVotePlan?.(prop.proposal_id, 'REJECT')}
+                                className="px-2.5 py-1 rounded-pill border border-hairline bg-white text-[11px] font-semibold flex items-center gap-1"
+                              >
+                                <ThumbsDown className="w-3 h-3" />
+                                <span>Reject</span>
+                              </button>
+                              {r.all_members_accepted && (
+                                <button
+                                  type="button"
+                                  onClick={() => onFinalizePlan?.(itin.itinerary_id)}
+                                  className="px-3 py-1 rounded-pill bg-block-lime border border-hairline text-[11px] font-bold text-black ml-auto"
+                                >
+                                  Confirm Plan
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
+          </>
+        )}
+
         {normalizedTab === 'TASKS' && (
           <>
             <div className="flex items-center justify-between">

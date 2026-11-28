@@ -21,25 +21,29 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from app.core.db import get_pg_conn
 from app.core.exceptions import ConflictError, DomainError, NotFoundError
 from app.core.security import decode_access_token, get_current_user
-from app.repositories import chat_repo, chat_task_repo, itinerary_repo
+from app.repositories import chat_plan_repo, chat_repo, chat_task_repo, itinerary_repo
 from app.schemas.chat import (
     AgentConfigUpdate,
     ChatAnalyzeRequest,
     ChatMemberAdd,
     ChatMemberRoleUpdate,
     ChatMessageIn,
+    ChatPlanFinalizeRequest,
+    ChatPlanProposeRequest,
+    ChatPlanVoteRequest,
     ConversationCreate,
     ConversationUpdate,
     InvitationCreate,
     InvitationRespond,
     MessageCreate,
     MessageUpdate,
+    PlanActionRespondRequest,
     ReadReceiptUpdate,
     TaskAuthorizeRequest,
     TaskCreate,
     TaskUpdate,
 )
-from app.services import chat_agent_service, chat_permission_service
+from app.services import chat_agent_service, chat_permission_service, chat_plan_agent
 from app.services.realtime_manager import realtime_manager
 
 logger = logging.getLogger("yatra.chat_router")
@@ -246,11 +250,14 @@ def _send_and_process_message(
             "message_new",
             {"conversation_id": conv_id, "message": agent_res["agent_message"]},
         )
+    for ev_name, ev_payload in agent_res.get("events") or []:
+        realtime_manager.broadcast_to_users_sync(member_ids, ev_name, ev_payload)
 
     return {
         "message": msg,
         "agent_message": agent_res.get("agent_message"),
         "proposed_task": agent_res.get("proposed_task"),
+        "plan_action": agent_res.get("plan_action"),
         "audit": agent_res.get("audit"),
     }
 
@@ -1042,6 +1049,105 @@ def authorize_proposed_task(
                 "leg": res["created_leg"],
             },
         )
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Plan-Driven Agent Actions & Group Acceptance in Chat
+# ---------------------------------------------------------------------------
+
+
+@router.get("/conversations/{conversation_id}/plan-actions")
+def list_plan_actions(
+    conversation_id: int,
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    current_user: dict[str, Any] = Depends(get_current_user),
+):
+    uid = _uid(current_user)
+    _require_conversation(conversation_id)
+    chat_permission_service.require_membership(chat_repo.get_member(conversation_id, uid))
+    return {"plan_actions": chat_plan_repo.list_plan_actions(conversation_id, status=status_filter)}
+
+
+@router.post("/plan-actions/{action_id}/respond")
+def respond_plan_action(
+    action_id: int,
+    payload: PlanActionRespondRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+):
+    uid = _uid(current_user)
+    try:
+        res = chat_plan_agent.respond_to_plan_action(
+            action_id=action_id,
+            actor_user_id=uid,
+            decision=payload.action,
+            span_start=payload.span_start,
+            span_end=payload.span_end,
+            seats=payload.seats,
+            hold_tickets=payload.hold_tickets,
+            auto_resolve_conflict=payload.auto_resolve_conflict,
+        )
+    except (NotFoundError, ConflictError):
+        raise
+    except DomainError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=exc.message) from exc
+
+    conv_id = int(res["plan_action"]["conversation_id"])
+    for ev_name, ev_payload in res.get("events") or []:
+        _broadcast_members(conv_id, ev_name, ev_payload)
+    return res
+
+
+@router.post("/conversations/{conversation_id}/plan/propose")
+def propose_plan_from_chat(
+    conversation_id: int,
+    payload: Optional[ChatPlanProposeRequest] = Body(default=None),
+    current_user: dict[str, Any] = Depends(get_current_user),
+):
+    uid = _uid(current_user)
+    res = chat_plan_agent.propose_plan_in_chat(
+        conversation_id,
+        uid,
+        itinerary_id=payload.itinerary_id if payload else None,
+    )
+    if res.get("agent_message"):
+        _broadcast_members(conversation_id, "message_new", {"conversation_id": conversation_id, "message": res["agent_message"]})
+    for ev_name, ev_payload in res.get("events") or []:
+        _broadcast_members(conversation_id, ev_name, ev_payload)
+    return res
+
+
+@router.post("/conversations/{conversation_id}/plan/vote")
+def vote_plan_from_chat(
+    conversation_id: int,
+    payload: ChatPlanVoteRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+):
+    uid = _uid(current_user)
+    res = chat_plan_agent.vote_plan_in_chat(conversation_id, payload.proposal_id, uid, payload.choice)
+    if res.get("agent_message"):
+        _broadcast_members(conversation_id, "message_new", {"conversation_id": conversation_id, "message": res["agent_message"]})
+    for ev_name, ev_payload in res.get("events") or []:
+        _broadcast_members(conversation_id, ev_name, ev_payload)
+    return res
+
+
+@router.post("/conversations/{conversation_id}/plan/finalize")
+def finalize_plan_from_chat(
+    conversation_id: int,
+    payload: Optional[ChatPlanFinalizeRequest] = Body(default=None),
+    current_user: dict[str, Any] = Depends(get_current_user),
+):
+    uid = _uid(current_user)
+    res = chat_plan_agent.finalize_plan_in_chat(
+        conversation_id,
+        uid,
+        itinerary_id=payload.itinerary_id if payload else None,
+    )
+    if res.get("agent_message"):
+        _broadcast_members(conversation_id, "message_new", {"conversation_id": conversation_id, "message": res["agent_message"]})
+    for ev_name, ev_payload in res.get("events") or []:
+        _broadcast_members(conversation_id, ev_name, ev_payload)
     return res
 
 

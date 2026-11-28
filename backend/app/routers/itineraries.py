@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends
 
 from app.core.security import get_current_user
 from app.repositories import itinerary_repo
-from app.schemas.itinerary import AIDraftRequest, ItineraryCreate, LegCreate, ParticipantAdd
+from app.schemas.itinerary import AIDraftRequest, ItineraryCreate, LegCreate, LegUpdate, ParticipantAdd
 from app.services import ai_planner, itinerary_service
 
 router = APIRouter(prefix="/api/itineraries", tags=["3.0 Itinerary Planning & AI Agent"])
@@ -13,6 +13,11 @@ def list_trip_itineraries(trip_id: int):
     return itinerary_repo.list_trip_itineraries(trip_id)
 
 
+@router.get("/trip/{trip_id}/snapshot")
+def get_trip_plan_snapshot(trip_id: int):
+    return itinerary_repo.get_trip_plan_snapshot(trip_id)
+
+
 @router.post("", status_code=201)
 def create_itinerary(payload: ItineraryCreate, _user: dict = Depends(get_current_user)):
     return itinerary_service.create_itinerary(payload)
@@ -21,6 +26,16 @@ def create_itinerary(payload: ItineraryCreate, _user: dict = Depends(get_current
 @router.post("/{itinerary_id}/legs", status_code=201)
 def add_leg(itinerary_id: int, payload: LegCreate, _user: dict = Depends(get_current_user)):
     return itinerary_service.add_leg(itinerary_id, payload)
+
+
+@router.patch("/legs/{leg_id}")
+def update_leg(leg_id: int, payload: LegUpdate, _user: dict = Depends(get_current_user)):
+    return itinerary_service.update_leg(leg_id, payload)
+
+
+@router.delete("/legs/{leg_id}")
+def delete_leg(leg_id: int, _user: dict = Depends(get_current_user)):
+    return itinerary_service.delete_leg(leg_id)
 
 
 @router.post("/legs/{leg_id}/participants", status_code=201)

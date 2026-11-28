@@ -80,14 +80,15 @@ export default function VotingSection({
 
             <div className="rounded-md bg-surface-soft p-3.5 flex items-center justify-between">
               <div className="font-bold text-lg">
-                {prop.approve_count} / {prop.required_votes} approvals ({prop.quorum_pct}%)
+                {prop.approve_count} / {prop.member_count || prop.required_votes} members accepted
               </div>
-              {prop.quorum_met ? (
+              {prop.approve_count >= (prop.member_count || prop.required_votes) &&
+              !(prop.votes || []).some((v) => v.choice === 'REJECT') ? (
                 <span className="inline-flex items-center gap-1 text-sm font-medium text-semantic-success">
-                  <Check className="w-4 h-4" /> Approved
+                  <Check className="w-4 h-4" /> All Accepted
                 </span>
               ) : (
-                <span className="caption-mono">PENDING</span>
+                <span className="caption-mono">ALL MEMBERS NEEDED</span>
               )}
             </div>
 

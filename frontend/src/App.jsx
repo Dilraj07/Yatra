@@ -337,8 +337,8 @@ export default function App({ hasClerk = true }) {
       </header>
 
       {/* Modern Segmented Navigation Tabs */}
-      <div className="max-w-[1280px] mx-auto w-full px-6 pt-6 pb-2">
-        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar border-b border-hairline pb-3">
+      <div className={`${activeTab === 'chat' ? 'max-w-[1440px]' : 'max-w-[1280px]'} mx-auto w-full px-4 sm:px-6 pt-3 pb-1`}>
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar border-b border-hairline pb-2.5">
           {WORKSPACE_TABS.map((t) => {
             const Icon = t.icon;
             const isActive = activeTab === t.id;
@@ -361,7 +361,7 @@ export default function App({ hasClerk = true }) {
       </div>
 
       {/* Main Content Area */}
-      <main className="max-w-[1280px] mx-auto w-full px-6 pb-16 flex-1 space-y-6">
+      <main className={`${activeTab === 'chat' ? 'max-w-[1440px] pb-4' : 'max-w-[1280px] pb-16'} mx-auto w-full px-4 sm:px-6 flex-1 space-y-4`}>
         <div key={activeTab} className="animate-tab-shift space-y-6">
           {activeTab === 'chat' && (
             <TripChatHub

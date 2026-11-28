@@ -44,7 +44,7 @@ export default function ConversationSidebar({
   }, [conversations, search]);
 
   return (
-    <aside className="flex flex-col h-full bg-white border-r border-hairline w-full md:w-72 lg:w-80 shrink-0">
+    <aside className="flex flex-col h-full bg-white border-r border-hairline w-full md:w-64 lg:w-68 shrink-0">
       {/* Header */}
       <div className="px-4 py-3 border-b border-hairline flex items-center justify-between">
         <h2 className="text-sm font-bold text-black tracking-tight">Groups & Chats</h2>

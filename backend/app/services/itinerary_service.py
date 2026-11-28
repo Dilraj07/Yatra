@@ -1,8 +1,8 @@
 from typing import Any
 
-from app.core.exceptions import DomainError
+from app.core.exceptions import ConflictError, DomainError, NotFoundError
 from app.repositories import itinerary_repo
-from app.schemas.itinerary import ItineraryCreate, LegCreate, ParticipantAdd
+from app.schemas.itinerary import ItineraryCreate, LegCreate, LegUpdate, ParticipantAdd
 
 
 def create_itinerary(payload: ItineraryCreate) -> dict[str, Any]:
@@ -24,6 +24,37 @@ def add_leg(itinerary_id: int, payload: LegCreate) -> dict[str, Any]:
         supplier_meta=payload.supplier_meta,
         participant_ids=payload.participant_ids,
     )
+
+
+def update_leg(leg_id: int, payload: LegUpdate) -> dict[str, Any]:
+    existing = itinerary_repo.get_leg(leg_id)
+    if not existing:
+        raise NotFoundError(f"Itinerary leg {leg_id} not found")
+    itin = itinerary_repo.get_itinerary(int(existing["itinerary_id"]))
+    if itin and itin.get("status") == "CONFIRMED":
+        raise ConflictError("Confirmed itinerary legs cannot be modified.")
+    fields = payload.model_dump(exclude_unset=True)
+    new_start = fields.get("span_start") or existing.get("span_start")
+    new_end = fields.get("span_end") or existing.get("span_end")
+    if new_start and new_end and new_end <= new_start:
+        raise DomainError("span_end must be after span_start")
+    updated = itinerary_repo.update_leg(leg_id, fields)
+    if not updated:
+        raise NotFoundError(f"Itinerary leg {leg_id} not found")
+    return updated
+
+
+def delete_leg(leg_id: int) -> dict[str, Any]:
+    existing = itinerary_repo.get_leg(leg_id)
+    if not existing:
+        raise NotFoundError(f"Itinerary leg {leg_id} not found")
+    itin = itinerary_repo.get_itinerary(int(existing["itinerary_id"]))
+    if itin and itin.get("status") == "CONFIRMED":
+        raise ConflictError("Confirmed itinerary legs cannot be removed.")
+    deleted = itinerary_repo.delete_leg(leg_id)
+    if not deleted:
+        raise NotFoundError(f"Itinerary leg {leg_id} not found")
+    return deleted
 
 
 def add_participant(leg_id: int, payload: ParticipantAdd) -> dict[str, Any]:

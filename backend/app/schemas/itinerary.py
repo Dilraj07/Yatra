@@ -21,6 +21,17 @@ class LegCreate(BaseModel):
     supplier_meta: dict[str, Any] = Field(default_factory=dict)
 
 
+class LegUpdate(BaseModel):
+    poi_id: Optional[int] = None
+    slot_id: Optional[int] = None
+    kind: Optional[Literal["FLIGHT", "HOTEL", "ATTRACTION", "TRANSFER", "ACTIVITY"]] = None
+    title: Optional[str] = Field(default=None, min_length=2, max_length=180)
+    span_start: Optional[datetime] = None
+    span_end: Optional[datetime] = None
+    est_cost_inr: Optional[float] = Field(default=None, ge=0)
+    supplier_meta: Optional[dict[str, Any]] = None
+
+
 class ParticipantAdd(BaseModel):
     user_id: int = Field(gt=0)
 

@@ -19,20 +19,21 @@ _MIGRATIONS_DIR = Path(__file__).resolve().parents[3] / "database" / "migrations
 
 
 def ensure_chat_schema() -> None:
-    """Apply idempotent chat/agent/task migration if PostgreSQL is reachable."""
+    """Apply idempotent chat/agent/task/plan migrations if PostgreSQL is reachable."""
     if pg_pool is None:
         return
-    sql_path = _MIGRATIONS_DIR / "002_group_chat_system.sql"
-    if not sql_path.exists():
-        return
-    try:
-        sql = sql_path.read_text(encoding="utf-8")
-        with pg_pool.connection(timeout=2.0) as conn:
-            conn.execute(sql)
-            conn.commit()
-        logger.info("Verified chat & AI operations schema in PostgreSQL.")
-    except Exception as exc:
-        logger.warning("Chat schema migration skipped/deferred: %s", exc)
+    for filename in ("002_group_chat_system.sql", "003_agent_plan_orchestration.sql"):
+        sql_path = _MIGRATIONS_DIR / filename
+        if not sql_path.exists():
+            continue
+        try:
+            sql = sql_path.read_text(encoding="utf-8")
+            with pg_pool.connection(timeout=2.0) as conn:
+                conn.execute(sql)
+                conn.commit()
+            logger.info("Verified %s in PostgreSQL.", filename)
+        except Exception as exc:
+            logger.warning("Migration %s skipped/deferred: %s", filename, exc)
 
 
 def init_db() -> None:
