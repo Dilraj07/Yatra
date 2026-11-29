@@ -4,6 +4,8 @@ from typing import Any
 import httpx
 from fastapi import APIRouter, Query
 
+from app.core.config import settings
+
 logger = logging.getLogger("yatra.radar")
 
 router = APIRouter(prefix="/api/radar", tags=["Live Real-Time Travel Radar (Zero-Auth)"])
@@ -309,5 +311,90 @@ def get_live_weather(
         "cost": "100% Free Open API",
     }
     _set_cached(cache_key, result)
+    return result
+
+
+@router.get("/flight-prices")
+def get_live_flight_prices(
+    origin: str = Query("DEL", min_length=3, max_length=3),
+    destination: str = Query("GOI", min_length=3, max_length=3),
+    outbound_date: str = Query(..., description="YYYY-MM-DD"),
+):
+    origin_code = origin.strip().upper()
+    dest_code = destination.strip().upper()
+    cache_key = f"flight_prices_{origin_code}_{dest_code}_{outbound_date}"
+    cached = _get_cached(cache_key)
+    if cached:
+        return cached
+
+    if not settings.serpapi_api_key:
+        return {
+            "configured": False,
+            "source": "unconfigured",
+            "origin": origin_code,
+            "destination": dest_code,
+            "outbound_date": outbound_date,
+            "currency": "INR",
+            "flights": [],
+            "message": "Set SERPAPI_API_KEY in backend/.env to fetch live Indian flight fares.",
+        }
+
+    params = {
+        "engine": "google_flights",
+        "departure_id": origin_code,
+        "arrival_id": dest_code,
+        "outbound_date": outbound_date,
+        "currency": "INR",
+        "hl": "en",
+        "type": "2",
+        "api_key": settings.serpapi_api_key,
+    }
+    flights: list[dict[str, Any]] = []
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.get("https://serpapi.com/search.json", params=params)
+            resp.raise_for_status()
+            data = resp.json()
+            for bucket in (data.get("best_flights") or []) + (data.get("other_flights") or []):
+                segs = bucket.get("flights") or []
+                if not segs:
+                    continue
+                first, last = segs[0], segs[-1]
+                flights.append({
+                    "airline": first.get("airline") or "Carrier",
+                    "flight_number": first.get("flight_number") or "",
+                    "departure_airport": (first.get("departure_airport") or {}).get("id") or origin_code,
+                    "departure_time": (first.get("departure_airport") or {}).get("time") or "",
+                    "arrival_airport": (last.get("arrival_airport") or {}).get("id") or dest_code,
+                    "arrival_time": (last.get("arrival_airport") or {}).get("time") or "",
+                    "duration_min": bucket.get("total_duration"),
+                    "stops": max(0, len(segs) - 1),
+                    "price_inr": bucket.get("price"),
+                    "airline_logo": bucket.get("airline_logo") or first.get("airline_logo"),
+                    "source": "serpapi_google_flights",
+                })
+    except Exception as exc:
+        logger.warning("SerpApi Google Flights fetch failed: %s", exc)
+        return {
+            "configured": True,
+            "source": "serpapi_error",
+            "origin": origin_code,
+            "destination": dest_code,
+            "outbound_date": outbound_date,
+            "currency": "INR",
+            "flights": [],
+            "message": f"Live fare lookup failed: {exc}",
+        }
+
+    result = {
+        "configured": True,
+        "source": "serpapi_google_flights",
+        "origin": origin_code,
+        "destination": dest_code,
+        "outbound_date": outbound_date,
+        "currency": "INR",
+        "flights": flights,
+    }
+    _CACHE[cache_key] = (time.time() + 585.0, result)  # 10-min TTL for fare search
     return result
 
