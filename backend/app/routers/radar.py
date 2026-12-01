@@ -398,3 +398,86 @@ def get_live_flight_prices(
     _CACHE[cache_key] = (time.time() + 585.0, result)  # 10-min TTL for fare search
     return result
 
+
+@router.get("/hotel-prices")
+def get_live_hotel_prices(
+    city: str = Query("Goa", min_length=2, max_length=60),
+    check_in_date: str = Query(..., description="YYYY-MM-DD"),
+    check_out_date: str = Query(..., description="YYYY-MM-DD"),
+):
+    city_name = city.strip().title()
+    cache_key = f"hotel_prices_{city_name.lower()}_{check_in_date}_{check_out_date}"
+    cached = _get_cached(cache_key)
+    if cached:
+        return cached
+
+    if not settings.serpapi_api_key:
+        return {
+            "configured": False,
+            "source": "unconfigured",
+            "city": city_name,
+            "check_in_date": check_in_date,
+            "check_out_date": check_out_date,
+            "currency": "INR",
+            "hotels": [],
+            "message": "Set SERPAPI_API_KEY in backend/.env to fetch live Indian hotel prices.",
+        }
+
+    params = {
+        "engine": "google_hotels",
+        "q": f"{city_name} hotels",
+        "check_in_date": check_in_date,
+        "check_out_date": check_out_date,
+        "currency": "INR",
+        "hl": "en",
+        "api_key": settings.serpapi_api_key,
+    }
+    hotels: list[dict[str, Any]] = []
+    try:
+        with httpx.Client(timeout=12.0) as client:
+            resp = client.get("https://serpapi.com/search.json", params=params)
+            resp.raise_for_status()
+            data = resp.json()
+            for prop in data.get("properties") or []:
+                rate = prop.get("rate_per_night") or {}
+                total = prop.get("total_rate") or {}
+                gps = prop.get("gps_coordinates") or {}
+                price_inr = rate.get("extracted_lowest") or rate.get("extracted_display_price")
+                total_inr = total.get("extracted_lowest") or total.get("extracted_display_price")
+                hotels.append({
+                    "name": prop.get("name") or "Hotel",
+                    "hotel_class": prop.get("hotel_class") or prop.get("type") or "",
+                    "rating": prop.get("overall_rating"),
+                    "reviews": prop.get("reviews"),
+                    "price_per_night_inr": price_inr,
+                    "total_rate_inr": total_inr,
+                    "lat": gps.get("latitude"),
+                    "lon": gps.get("longitude"),
+                    "link": prop.get("link") or "",
+                    "source": "serpapi_google_hotels",
+                })
+    except Exception as exc:
+        logger.warning("SerpApi Google Hotels fetch failed: %s", exc)
+        return {
+            "configured": True,
+            "source": "serpapi_error",
+            "city": city_name,
+            "check_in_date": check_in_date,
+            "check_out_date": check_out_date,
+            "currency": "INR",
+            "hotels": [],
+            "message": f"Live hotel lookup failed: {exc}",
+        }
+
+    result = {
+        "configured": True,
+        "source": "serpapi_google_hotels",
+        "city": city_name,
+        "check_in_date": check_in_date,
+        "check_out_date": check_out_date,
+        "currency": "INR",
+        "hotels": hotels,
+    }
+    _CACHE[cache_key] = (time.time() + 585.0, result)  # 10-min TTL for hotel rates
+    return result
+

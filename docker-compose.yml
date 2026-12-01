@@ -12,6 +12,9 @@ services:
       - yatra_pg_data:/var/lib/postgresql/data
       - ./database/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
       - ./database/seed.sql:/docker-entrypoint-initdb.d/02_seed.sql:ro
+      - ./database/migrations/002_group_chat_system.sql:/docker-entrypoint-initdb.d/03_002_group_chat_system.sql:ro
+      - ./database/migrations/003_agent_plan_orchestration.sql:/docker-entrypoint-initdb.d/04_003_agent_plan_orchestration.sql:ro
+      - ./database/migrations/004_payment_system.sql:/docker-entrypoint-initdb.d/05_004_payment_system.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-yatra} -d ${POSTGRES_DB:-yatra_db}"]
       interval: 5s
@@ -41,12 +44,20 @@ services:
       MONGO_URL: mongodb://mongo:27017
       MONGO_DB: ${MONGO_DB:-yatra_nosql}
       JWT_SECRET: ${JWT_SECRET:-yatra-dev-jwt-secret-change-in-production}
+      DEV_AUTH_BYPASS: ${DEV_AUTH_BYPASS:-false}
+      ALLOW_SANDBOX_FALLBACK: ${ALLOW_SANDBOX_FALLBACK:-true}
+      OPEN_AI_API: ${OPEN_AI_API:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.0-flash}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
       DUFFEL_API_KEY: ${DUFFEL_API_KEY:-}
       LITEAPI_KEY: ${LITEAPI_KEY:-}
       RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-}
       RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-}
+      RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-}
+      SERPAPI_API_KEY: ${SERPAPI_API_KEY:-}
+      CLERK_SECRET_KEY: ${CLERK_SECRET_KEY:-}
     ports:
       - "8000:8000"
     depends_on:
@@ -60,10 +71,8 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
     container_name: yatra_frontend
-    environment:
-      VITE_API_PROXY_TARGET: http://backend:8000
     ports:
-      - "5173:5173"
+      - "5173:80"
     depends_on:
       - backend
 

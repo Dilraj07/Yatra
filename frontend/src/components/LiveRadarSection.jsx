@@ -30,6 +30,10 @@ export default function LiveRadarSection({ activeTripId, notify }) {
   const [fareDate, setFareDate] = useState(() => new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10));
   const [faresData, setFaresData] = useState(null);
   const [faresLoading, setFaresLoading] = useState(false);
+  const [hotelCheckIn, setHotelCheckIn] = useState(() => new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10));
+  const [hotelCheckOut, setHotelCheckOut] = useState(() => new Date(Date.now() + 9 * 86400000).toISOString().slice(0, 10));
+  const [hotelPricesData, setHotelPricesData] = useState(null);
+  const [hotelPricesLoading, setHotelPricesLoading] = useState(false);
 
   const fetchLiveFeeds = useCallback(async (cityKey) => {
     setLoading(true);
@@ -83,6 +87,21 @@ export default function LiveRadarSection({ activeTripId, notify }) {
     }
   }
 
+  async function handleCheckHotelPrices(e) {
+    if (e) e.preventDefault();
+    setHotelPricesLoading(true);
+    try {
+      const res = await apiRequest(
+        `/api/radar/hotel-prices?city=${encodeURIComponent(selectedCity)}&check_in_date=${encodeURIComponent(hotelCheckIn)}&check_out_date=${encodeURIComponent(hotelCheckOut)}`
+      );
+      setHotelPricesData(res);
+    } catch (err) {
+      if (notify) notify('error', `Could not fetch hotel rates: ${err.message}`);
+    } finally {
+      setHotelPricesLoading(false);
+    }
+  }
+
   async function handleBookHotel(hotel) {
     openRazorpayCheckout({
       amountInr: hotel.est_cost_inr || 4500,
@@ -108,10 +127,10 @@ export default function LiveRadarSection({ activeTripId, notify }) {
   }
 
   async function handleBookFlight(flight) {
-    const flightCost = 3400;
+    const flightCost = flight.price_inr || flight.est_cost_inr || 3400;
     openRazorpayCheckout({
       amountInr: flightCost,
-      title: `${flight.airline} (${flight.callsign}) Air Seat`,
+      title: `${flight.airline} (${flight.callsign || flight.flight_number || 'Flight'}) Air Seat`,
       description: `Commercial Air Seat to ${selectedCity?.toUpperCase() || 'Destination'}`,
       notes: {
         callsign: flight.callsign,
@@ -280,9 +299,20 @@ export default function LiveRadarSection({ activeTripId, notify }) {
                       {f.departure_time} -&gt; {f.arrival_time} · {f.stops === 0 ? 'Non-stop' : `${f.stops} stop`}
                     </div>
                   </div>
-                  <span className="font-mono font-bold text-black">
-                    {f.price_inr ? `INR ${Number(f.price_inr).toLocaleString('en-IN')}` : 'N/A'}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono font-bold text-black">
+                      {f.price_inr ? `INR ${Number(f.price_inr).toLocaleString('en-IN')}` : 'N/A'}
+                    </span>
+                    {f.price_inr && (
+                      <button
+                        type="button"
+                        onClick={() => handleBookFlight(f)}
+                        className="btn-success py-1 px-2.5 rounded-pill text-[11px] font-semibold cursor-pointer"
+                      >
+                        Book
+                      </button>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>
@@ -358,6 +388,71 @@ export default function LiveRadarSection({ activeTripId, notify }) {
               {hotelsData?.hotels?.length || 0} found
             </span>
           </div>
+
+          <form onSubmit={handleCheckHotelPrices} className="rounded-xl bg-surface-soft p-3 border border-hairline flex flex-wrap items-center gap-2">
+            <input
+              type="date"
+              aria-label="Hotel Check-in"
+              value={hotelCheckIn}
+              onChange={(e) => setHotelCheckIn(e.target.value)}
+              className="text-xs font-mono bg-white border border-hairline rounded-lg px-2 py-1.5"
+            />
+            <input
+              type="date"
+              aria-label="Hotel Check-out"
+              value={hotelCheckOut}
+              onChange={(e) => setHotelCheckOut(e.target.value)}
+              className="text-xs font-mono bg-white border border-hairline rounded-lg px-2 py-1.5"
+            />
+            <button
+              type="submit"
+              disabled={hotelPricesLoading}
+              className="btn-secondary text-xs py-1.5 px-3"
+            >
+              {hotelPricesLoading ? 'Checking...' : 'Check INR Rates'}
+            </button>
+          </form>
+
+          {hotelPricesData && (
+            <div className="rounded-xl border border-hairline bg-white p-3 space-y-2">
+              <div className="flex items-center justify-between text-[11px] font-mono text-black/60">
+                <span>{hotelPricesData.city} ({hotelPricesData.check_in_date} -&gt; {hotelPricesData.check_out_date})</span>
+                <span>{hotelPricesData.configured ? `${hotelPricesData.hotels?.length || 0} stays` : 'Not configured'}</span>
+              </div>
+              {hotelPricesData.message && (
+                <p className="text-xs text-black/60">{hotelPricesData.message}</p>
+              )}
+              {(hotelPricesData.hotels || []).slice(0, 6).map((h, i) => (
+                <div key={`${h.name}-${i}`} className="flex items-center justify-between gap-2 text-xs py-1.5 border-t border-hairline">
+                  <div className="min-w-0">
+                    <span className="font-semibold text-black block truncate">{h.name}</span>
+                    <div className="text-[11px] text-black/50 font-mono">
+                      {h.hotel_class || 'Stay'}
+                      {h.rating ? ` · ${h.rating}/5 (${h.reviews || 0})` : ''}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="font-mono font-bold text-black">
+                      {h.price_per_night_inr ? `INR ${Number(h.price_per_night_inr).toLocaleString('en-IN')}/nt` : 'N/A'}
+                    </span>
+                    {h.price_per_night_inr && (
+                      <button
+                        type="button"
+                        onClick={() => handleBookHotel({
+                          name: h.name,
+                          locality: h.hotel_class || hotelPricesData.city,
+                          est_cost_inr: h.price_per_night_inr,
+                        })}
+                        className="btn-success py-1 px-2.5 rounded-pill text-[11px] font-semibold cursor-pointer"
+                      >
+                        Book
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
 
           <div className="space-y-3 max-h-[520px] overflow-y-auto pr-1">
             {(hotelsData?.hotels || []).map((hotel, idx) => (

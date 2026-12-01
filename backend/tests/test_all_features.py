@@ -78,6 +78,7 @@ def test_feature1_clerk_user_sync(monkeypatch):
         mock_db[email] = u
         return u
 
+    monkeypatch.setattr(auth_service.settings, "clerk_secret_key", "")
     monkeypatch.setattr(user_repo, "get_user_by_email", mock_get_user_by_email)
     monkeypatch.setattr(user_repo, "create_user", mock_create_user)
 

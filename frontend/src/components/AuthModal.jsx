@@ -3,6 +3,77 @@ import { X } from 'lucide-react';
 import { SignIn, useUser, useClerk } from '@clerk/react';
 import { apiRequest, setAuthSession } from '../api/client';
 
+function ClerkAuthTab({ clerkState, onClose, onSwitchDemo }) {
+  const { isSignedIn: clerkSignedIn, user: clerkUser } = useUser();
+  const { signOut: clerkSignOut } = useClerk();
+
+  if (clerkSignedIn && clerkUser) {
+    return (
+      <div className="p-5 rounded-xl border border-hairline bg-surface-soft text-center space-y-3">
+        <div className="w-14 h-14 rounded-full mx-auto overflow-hidden border border-hairline shadow-2xs">
+          {clerkUser.imageUrl ? (
+            <img src={clerkUser.imageUrl} alt={clerkUser.fullName || 'User'} className="w-full h-full object-cover" />
+          ) : (
+            <div className="w-full h-full bg-slate-900 text-white flex items-center justify-center font-bold">
+              {clerkUser.firstName?.charAt(0) || 'U'}
+            </div>
+          )}
+        </div>
+        <div>
+          <h3 className="text-sm font-bold text-black">{clerkUser.fullName || clerkUser.username || 'Traveler'}</h3>
+          <p className="text-xs text-black/60">{clerkUser.primaryEmailAddress?.emailAddress}</p>
+        </div>
+        <div className="flex gap-2 pt-2">
+          <button onClick={onClose} className="btn-primary flex-1 text-xs py-2">
+            Continue to Workspace
+          </button>
+          <button
+            onClick={async () => {
+              await clerkSignOut();
+            }}
+            className="btn-secondary text-xs py-2 px-4 text-rose-600 hover:bg-rose-50"
+          >
+            Sign out
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="clerk-container w-full flex justify-center">
+      <SignIn
+        routing="hash"
+        appearance={{
+          elements: {
+            rootBox: 'w-full',
+            cardBox: 'w-full shadow-none border-0 p-0 bg-transparent',
+            card: 'w-full shadow-none border-0 p-0 bg-transparent',
+            header: 'hidden',
+            headerTitle: 'hidden',
+            headerSubtitle: 'hidden',
+            socialButtonsBlockButton:
+              'border border-hairline rounded-lg text-xs font-semibold py-2.5 hover:bg-surface-soft transition-colors text-black shadow-none',
+            formButtonPrimary:
+              'btn-primary rounded-lg text-xs py-2.5 font-semibold transition-all shadow-none w-full',
+            formFieldInput: 'field-input text-xs py-2 w-full',
+            footer: 'bg-transparent border-0 pt-3 pb-6 px-0',
+            footerAction: 'text-xs text-black/60',
+            footerActionLink: 'text-sky-600 hover:text-sky-700 font-semibold text-xs',
+            footerPages: 'hidden',
+            dividerRow: 'my-3 text-black/40',
+            formFieldLabel: 'text-[11px] font-mono uppercase tracking-wider text-black/70 mb-1',
+          },
+          layout: {
+            logoPlacement: 'none',
+            showOptionalFields: false,
+          },
+        }}
+      />
+    </div>
+  );
+}
+
 export default function AuthModal({ open, onClose, onAuthSuccess, hasClerk = true }) {
   const [activeTab, setActiveTab] = useState(hasClerk ? 'clerk' : 'demo'); // 'clerk' | 'demo'
 
@@ -14,10 +85,6 @@ export default function AuthModal({ open, onClose, onAuthSuccess, hasClerk = tru
   const [homeCity, setHomeCity] = useState('Bengaluru');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-
-  // Clerk hook data
-  const { isLoaded: clerkLoaded, isSignedIn: clerkSignedIn, user: clerkUser } = useUser();
-  const { signOut: clerkSignOut } = useClerk();
 
   if (!open) return null;
 
@@ -106,87 +173,7 @@ export default function AuthModal({ open, onClose, onAuthSuccess, hasClerk = tru
         {/* TAB 1: Clerk Authentication */}
         {hasClerk && activeTab === 'clerk' && (
           <div className="space-y-4">
-            {clerkSignedIn && clerkUser ? (
-              <div className="p-5 rounded-xl border border-hairline bg-surface-soft text-center space-y-3">
-                <div className="w-14 h-14 rounded-full mx-auto overflow-hidden border border-hairline shadow-2xs">
-                  {clerkUser.imageUrl ? (
-                    <img src={clerkUser.imageUrl} alt={clerkUser.fullName || 'User'} className="w-full h-full object-cover" />
-                  ) : (
-                    <div className="w-full h-full bg-slate-900 text-white flex items-center justify-center font-bold">
-                      {clerkUser.firstName?.charAt(0) || 'U'}
-                    </div>
-                  )}
-                </div>
-                <div>
-                  <h3 className="text-sm font-bold text-black">{clerkUser.fullName || clerkUser.username || 'Traveler'}</h3>
-                  <p className="text-xs text-black/60">{clerkUser.primaryEmailAddress?.emailAddress}</p>
-                </div>
-                <div className="flex gap-2 pt-2">
-                  <button
-                    onClick={onClose}
-                    className="btn-primary flex-1 text-xs py-2"
-                  >
-                    Continue to Workspace
-                  </button>
-                  <button
-                    onClick={async () => {
-                      await clerkSignOut();
-                    }}
-                    className="btn-secondary text-xs py-2 px-4 text-rose-600 hover:bg-rose-50"
-                  >
-                    Sign out
-                  </button>
-                </div>
-              </div>
-            ) : hasClerk ? (
-              <div className="clerk-container w-full flex justify-center">
-                <SignIn
-                  routing="hash"
-                  appearance={{
-                    elements: {
-                      rootBox: 'w-full',
-                      cardBox: 'w-full shadow-none border-0 p-0 bg-transparent',
-                      card: 'w-full shadow-none border-0 p-0 bg-transparent',
-                      header: 'hidden',
-                      headerTitle: 'hidden',
-                      headerSubtitle: 'hidden',
-                      socialButtonsBlockButton:
-                        'border border-hairline rounded-lg text-xs font-semibold py-2.5 hover:bg-surface-soft transition-colors text-black shadow-none',
-                      formButtonPrimary:
-                        'btn-primary rounded-lg text-xs py-2.5 font-semibold transition-all shadow-none w-full',
-                      formFieldInput:
-                        'field-input text-xs py-2 w-full',
-                      footer:
-                        'bg-transparent border-0 pt-3 pb-6 px-0',
-                      footerAction:
-                        'text-xs text-black/60',
-                      footerActionLink:
-                        'text-sky-600 hover:text-sky-700 font-semibold text-xs',
-                      footerPages:
-                        'hidden',
-                      dividerRow: 'my-3 text-black/40',
-                      formFieldLabel: 'text-[11px] font-mono uppercase tracking-wider text-black/70 mb-1',
-                    },
-                    layout: {
-                      logoPlacement: 'none',
-                      showOptionalFields: false,
-                    },
-                  }}
-                />
-              </div>
-            ) : (
-              <div className="p-4 rounded-xl border border-hairline bg-surface-soft text-center space-y-2">
-                <p className="text-xs text-black/70">
-                  Clerk is not configured in this environment. Please switch to the Demo Accounts tab.
-                </p>
-                <button
-                  onClick={() => setActiveTab('demo')}
-                  className="btn-primary text-xs py-1.5 px-4"
-                >
-                  Use Demo Accounts
-                </button>
-              </div>
-            )}
+            <ClerkAuthTab onClose={onClose} onSwitchDemo={() => setActiveTab('demo')} />
           </div>
         )}
 

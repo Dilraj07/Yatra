@@ -58,3 +58,54 @@ def test_production_sandbox_fallback_fail_closed(monkeypatch):
         auth_service.sync_clerk_user(
             ClerkSyncRequest(email="user@example.com", full_name="Test", clerk_id="user_1")
         )
+
+
+def test_trips_mutations_reject_bogus_bearer_token(monkeypatch):
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    monkeypatch.setattr(settings, "dev_auth_bypass", False)
+    client = TestClient(app)
+    res = client.post(
+        "/api/trips/1/members",
+        headers={"Authorization": "Bearer not_a_real_jwt"},
+        json={"user_id": 2, "role": "MEMBER", "budget_ceiling": 10000, "joining_city": "Delhi"},
+    )
+    assert res.status_code == 401
+
+
+def test_health_ready_probe(monkeypatch):
+    from fastapi.testclient import TestClient
+    import app.main as main_mod
+
+    with TestClient(main_mod.app) as client:
+        ok = client.get("/api/health/ready")
+        assert ok.status_code == 200
+        assert ok.json()["postgres"] is True
+
+        monkeypatch.setattr(main_mod, "_draining", True)
+        draining = client.get("/api/health/ready")
+        assert draining.status_code == 503
+        assert draining.json()["status"] == "draining"
+
+
+def test_placeholder_keys_stripped():
+    from app.core.config import Settings
+
+    s = Settings(_env_file=None, OPEN_AI_API="sk-proj-placeholder", clerk_secret_key="pk_test_placeholder")
+    assert s.openai_api_key == ""
+    assert s.clerk_secret_key == ""
+
+
+def test_radar_hotel_prices_unconfigured(monkeypatch):
+    from fastapi.testclient import TestClient
+    import app.routers.radar as radar_mod
+    from app.main import app
+
+    monkeypatch.setattr(radar_mod.settings, "serpapi_api_key", "")
+    radar_mod._CACHE.clear()
+    res = TestClient(app).get("/api/radar/hotel-prices?city=Goa&check_in_date=2026-12-18&check_out_date=2026-12-20")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["configured"] is False
+    assert body["hotels"] == []

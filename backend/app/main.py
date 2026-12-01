@@ -6,9 +6,10 @@ from contextlib import asynccontextmanager
 import psycopg
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.core.config import settings
-from app.core.db import close_db, init_db
+from app.core.db import close_db, get_pg_conn, init_db
 from app.core.exceptions import DomainError, domain_error_handler, psycopg_error_handler
 from app.routers import audit, auth, chat, chat_realtime, expenses, inventory, itineraries, payments, radar, saga, trips, voting
 from app.services.realtime_manager import realtime_manager
@@ -17,12 +18,18 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(nam
 logger = logging.getLogger("yatra.api")
 
 
+_draining = False
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    global _draining
+    _draining = False
     init_db()
     realtime_manager.set_loop(asyncio.get_running_loop())
     logger.info("Yatra backend initialized (PostgreSQL pool + realtime hub).")
     yield
+    _draining = True
     close_db()
     logger.info("Yatra backend connections closed.")
 
@@ -69,9 +76,6 @@ app.include_router(payments.router)
 app.include_router(audit.router)
 
 
-from app.core.config import settings
-
-
 @app.get("/api/health", tags=["Health"])
 def health():
     return {
@@ -82,3 +86,15 @@ def health():
         "openai_model": settings.openai_model if settings.openai_api_key else None,
         "ai_engine": f"openai_{settings.openai_model}" if settings.openai_api_key else ("gemini" if settings.gemini_api_key else "local"),
     }
+
+
+@app.get("/api/health/ready", tags=["Health"])
+def health_ready():
+    if _draining:
+        return JSONResponse(status_code=503, content={"status": "draining", "postgres": False})
+    try:
+        with get_pg_conn() as conn:
+            conn.execute("SELECT 1")
+        return {"status": "ready", "postgres": True}
+    except Exception as exc:
+        return JSONResponse(status_code=503, content={"status": "not_ready", "postgres": False, "detail": str(exc)})

@@ -5,12 +5,17 @@ import App from './App.jsx';
 import './index.css';
 import 'katex/dist/katex.min.css';
 
-const PUBLISHABLE_KEY = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY;
+const RAW_KEY = (import.meta.env.VITE_CLERK_PUBLISHABLE_KEY || '').trim();
+const HAS_CLERK = Boolean(RAW_KEY && !RAW_KEY.toLowerCase().includes('placeholder'));
 
 ReactDOM.createRoot(document.getElementById('root')).render(
   <React.StrictMode>
-    <ClerkProvider publishableKey={PUBLISHABLE_KEY} afterSignOutUrl="/">
-      <App hasClerk={Boolean(PUBLISHABLE_KEY)} />
-    </ClerkProvider>
+    {HAS_CLERK ? (
+      <ClerkProvider publishableKey={RAW_KEY} afterSignOutUrl="/">
+        <App hasClerk />
+      </ClerkProvider>
+    ) : (
+      <App hasClerk={false} />
+    )}
   </React.StrictMode>
 );

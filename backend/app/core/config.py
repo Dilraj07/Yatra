@@ -1,5 +1,5 @@
 from pathlib import Path
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _CORE_DIR = Path(__file__).resolve().parent
@@ -48,6 +48,12 @@ class Settings(BaseSettings):
     serpapi_api_key: str = ""
     clerk_secret_key: str = ""
     allow_sandbox_fallback: bool = True
+
+    @field_validator("openai_api_key", "gemini_api_key", "clerk_secret_key", mode="before")
+    @classmethod
+    def _strip_placeholder_keys(cls, v: str) -> str:
+        val = str(v or "").strip()
+        return "" if "placeholder" in val.lower() else val
 
 
 settings = Settings()

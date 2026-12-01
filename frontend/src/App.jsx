@@ -70,7 +70,7 @@ function YatraLogo({ size = 'md' }) {
   );
 }
 
-export default function App({ hasClerk = true }) {
+function AppCore({ hasClerk = true, clerkState }) {
   const [user, setUser] = useState(() => getStoredUser());
   const [authOpen, setAuthOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
@@ -78,9 +78,7 @@ export default function App({ hasClerk = true }) {
   const [activeTab, setActiveTab] = useState('chat');
   const [isScrolled, setIsScrolled] = useState(false);
 
-  // Clerk Authentication Hooks
-  const { isLoaded: clerkLoaded, isSignedIn: clerkSignedIn, user: clerkUser } = useUser();
-  const { signOut: clerkSignOut } = useClerk();
+  const { isLoaded: clerkLoaded, isSignedIn: clerkSignedIn, user: clerkUser, signOut: clerkSignOut } = clerkState;
 
   const [allUsers, setAllUsers] = useState([]);
   const [trips, setTrips] = useState([]);
@@ -137,7 +135,7 @@ export default function App({ hasClerk = true }) {
   }, [hasClerk, clerkLoaded, clerkSignedIn, clerkUser, user, notify]);
 
   const handleSignOut = async () => {
-    if (clerkSignedIn) {
+    if (clerkSignedIn && clerkSignOut) {
       try {
         await clerkSignOut();
       } catch (err) {
@@ -499,5 +497,22 @@ export default function App({ hasClerk = true }) {
       />
       <ConstraintBanner feedback={feedback} onClose={() => setFeedback(null)} />
     </div>
+  );
+}
+
+function AppWithClerk(props) {
+  const { isLoaded, isSignedIn, user } = useUser();
+  const { signOut } = useClerk();
+  return <AppCore {...props} clerkState={{ isLoaded, isSignedIn, user, signOut }} />;
+}
+
+export default function App({ hasClerk = true }) {
+  return hasClerk ? (
+    <AppWithClerk hasClerk />
+  ) : (
+    <AppCore
+      hasClerk={false}
+      clerkState={{ isLoaded: false, isSignedIn: false, user: null, signOut: null }}
+    />
   );
 }

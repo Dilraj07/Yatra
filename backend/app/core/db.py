@@ -33,6 +33,8 @@ def ensure_chat_schema() -> None:
                 conn.commit()
             logger.info("Verified %s in PostgreSQL.", filename)
         except Exception as exc:
+            if not settings.allow_sandbox_fallback:
+                raise RuntimeError(f"Migration {filename} failed in strict mode: {exc}") from exc
             logger.warning("Migration %s skipped/deferred: %s", filename, exc)
 
 
