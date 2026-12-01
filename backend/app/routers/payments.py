@@ -1,6 +1,7 @@
+import json
 from typing import Any, Optional
 
-from fastapi import APIRouter, Body, Depends
+from fastapi import APIRouter, Body, Depends, Header, Request
 
 from app.core.security import get_current_user
 from app.schemas.payment import (
@@ -19,8 +20,19 @@ def _uid(current_user: dict[str, Any]) -> int:
 
 
 @router.get("/trip/{trip_id}")
-def get_trip_payments(trip_id: int):
+def get_trip_payments(trip_id: int, current_user: dict[str, Any] = Depends(get_current_user)):
+    payment_service._require_trip_member(trip_id, _uid(current_user))
     return payment_service.get_trip_payment_summary(trip_id)
+
+
+@router.post("/webhook")
+async def razorpay_webhook(
+    request: Request,
+    x_razorpay_signature: str = Header(default="", alias="X-Razorpay-Signature"),
+):
+    raw_body = await request.body()
+    event_payload = json.loads(raw_body.decode("utf-8") or "{}")
+    return payment_service.handle_razorpay_webhook(raw_body, x_razorpay_signature, event_payload)
 
 
 @router.post("/orders", status_code=201)

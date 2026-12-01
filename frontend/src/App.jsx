@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import {
   LogOut,
   RefreshCw,
@@ -110,17 +110,30 @@ export default function App({ hasClerk = true }) {
     setFeedback({ type, message, pgDetail });
   }, []);
 
+  const clerkSyncInFlightRef = useRef(null);
+
   // Synchronize authenticated Clerk session with Yatra local & backend profile
   useEffect(() => {
-    if (hasClerk && clerkLoaded && clerkSignedIn && clerkUser) {
-      const clerkEmail = clerkUser.primaryEmailAddress?.emailAddress || `${clerkUser.id}@clerk.local`;
-      if (!user || user.clerk_id !== clerkUser.id || user.email !== clerkEmail) {
-        clerkSync(clerkUser).then((synced) => {
-          setUser({ ...synced, clerk_id: clerkUser.id });
-          notify('success', `Signed in as ${synced.full_name} via Clerk`);
-        });
-      }
-    }
+    if (!hasClerk || !clerkLoaded || !clerkSignedIn || !clerkUser) return;
+    const clerkEmail = clerkUser.primaryEmailAddress?.emailAddress || `${clerkUser.id}@clerk.local`;
+    const hasChatToken = Boolean(getChatAuthToken());
+    const needsSync =
+      !user ||
+      !hasChatToken ||
+      user.clerk_id !== clerkUser.id ||
+      user.email !== clerkEmail;
+
+    if (!needsSync || clerkSyncInFlightRef.current === clerkUser.id) return;
+    clerkSyncInFlightRef.current = clerkUser.id;
+    clerkSync(clerkUser)
+      .then((synced) => {
+        setUser({ ...synced, clerk_id: clerkUser.id });
+        setAuthOpen(false);
+        notify('success', `Signed in as ${synced.full_name} via Clerk`);
+      })
+      .finally(() => {
+        clerkSyncInFlightRef.current = null;
+      });
   }, [hasClerk, clerkLoaded, clerkSignedIn, clerkUser, user, notify]);
 
   const handleSignOut = async () => {

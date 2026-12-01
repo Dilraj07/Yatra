@@ -39,3 +39,22 @@ def test_greedy_settlement_balances_to_zero():
     assert len(transfers) == 2
     assert sum(t["amount_inr"] for t in transfers) == 2000.00
     assert all(t["to_name"] == "Dilraj" for t in transfers)
+
+
+def test_production_sandbox_fallback_fail_closed(monkeypatch):
+    from app.core.exceptions import UnauthorizedError
+    from app.schemas.auth import ClerkSyncRequest
+    from app.services import auth_service, payment_service
+
+    monkeypatch.setattr(settings, "allow_sandbox_fallback", False)
+    monkeypatch.setattr(settings, "dev_auth_bypass", False)
+    monkeypatch.setattr(settings, "clerk_secret_key", "")
+    monkeypatch.setattr(settings, "razorpay_webhook_secret", "")
+    monkeypatch.setattr(settings, "razorpay_key_secret", "")
+
+    assert payment_service.verify_razorpay_webhook_signature(b"{}", "anything") is False
+
+    with pytest.raises(UnauthorizedError):
+        auth_service.sync_clerk_user(
+            ClerkSyncRequest(email="user@example.com", full_name="Test", clerk_id="user_1")
+        )

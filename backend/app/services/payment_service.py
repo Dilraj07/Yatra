@@ -36,6 +36,15 @@ def verify_razorpay_signature(order_id: str, payment_id: str, signature: str) ->
     return hmac.compare_digest(expected, (signature or "").strip())
 
 
+def verify_razorpay_webhook_signature(raw_body: bytes, signature: str) -> bool:
+    configured = settings.razorpay_webhook_secret or settings.razorpay_key_secret
+    if not configured and not settings.allow_sandbox_fallback:
+        return False
+    secret = (configured or SANDBOX_HMAC_KEY).encode("utf-8")
+    expected = hmac.new(secret, raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, (signature or "").strip())
+
+
 def _require_trip_member(trip_id: int, user_id: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     detail = trip_repo.get_trip_detail(trip_id)
     if not detail or not detail.get("trip"):
@@ -145,6 +154,9 @@ def create_checkout_order(actor_user_id: int, payload: PaymentOrderCreate) -> di
         except Exception as exc:
             logger.warning("Razorpay live order fallback to sandbox: %s", exc)
 
+    if sandbox_mode and not settings.allow_sandbox_fallback:
+        raise DomainError("Razorpay live credentials are required when sandbox fallback is disabled.")
+
     meta = {
         "description": payload.description or trip.get("title", "Yatra Trip Payment"),
         "payee_user_id": payload.payee_user_id,
@@ -172,46 +184,18 @@ def create_checkout_order(actor_user_id: int, payload: PaymentOrderCreate) -> di
     }
 
 
-def verify_and_capture(actor_user_id: int, payload: PaymentVerifyRequest) -> dict[str, Any]:
-    payment = payment_repo.get_payment_by_order_id(payload.razorpay_order_id)
-    if not payment:
-        raise NotFoundError(f"Payment order {payload.razorpay_order_id} not found")
-
-    trip, _ = _require_trip_member(int(payment["trip_id"]), actor_user_id)
-    is_owner = int(payment["user_id"]) == int(actor_user_id)
-    is_organizer = int(trip.get("organizer_id") or 0) == int(actor_user_id)
-    if not (is_owner or is_organizer):
-        raise DomainError("Only the order creator or trip organizer can verify this payment.")
-
-    if payment["status"] == "CAPTURED":
-        raise ConflictError("Payment order has already been captured.")
-    if payment["status"] in ("REFUNDED", "FAILED"):
-        raise ConflictError(f"Cannot capture payment in '{payment['status']}' state.")
-
-    if not verify_razorpay_signature(
-        payload.razorpay_order_id,
-        payload.razorpay_payment_id,
-        payload.razorpay_signature,
-    ):
-        payment_repo.mark_payment_failed(int(payment["payment_id"]), "Invalid HMAC-SHA256 signature")
-        raise DomainError("Invalid Razorpay HMAC-SHA256 signature.")
-
-    captured = payment_repo.capture_payment_atomic(
-        payment_id=int(payment["payment_id"]),
-        razorpay_payment_id=payload.razorpay_payment_id,
-        signature=payload.razorpay_signature,
-        payment_method=payload.payment_method,
-    )
-    if not captured:
-        raise ConflictError("Payment was concurrently captured or modified.")
-
+def _finalize_captured_payment(
+    captured: dict[str, Any],
+    actor_user_id: int,
+    execute_booking: bool = True,
+) -> dict[str, Any]:
     saga_res = None
     expense_res = None
     trip_id = int(captured["trip_id"])
     purpose = captured.get("purpose") or "ITINERARY_BOOKING"
     meta = captured.get("metadata_json") or {}
 
-    if purpose == "ITINERARY_BOOKING" and payload.execute_booking and captured.get("itinerary_id"):
+    if purpose == "ITINERARY_BOOKING" and execute_booking and captured.get("itinerary_id"):
         saga_res = saga_engine.execute_booking_saga(
             itinerary_id=int(captured["itinerary_id"]),
             payer_user_id=int(captured["user_id"]),
@@ -279,6 +263,87 @@ def verify_and_capture(actor_user_id: int, payload: PaymentVerifyRequest) -> dic
         "saga": saga_res,
         "expense": expense_res,
     }
+
+
+def verify_and_capture(actor_user_id: int, payload: PaymentVerifyRequest) -> dict[str, Any]:
+    payment = payment_repo.get_payment_by_order_id(payload.razorpay_order_id)
+    if not payment:
+        raise NotFoundError(f"Payment order {payload.razorpay_order_id} not found")
+
+    trip, _ = _require_trip_member(int(payment["trip_id"]), actor_user_id)
+    is_owner = int(payment["user_id"]) == int(actor_user_id)
+    is_organizer = int(trip.get("organizer_id") or 0) == int(actor_user_id)
+    if not (is_owner or is_organizer):
+        raise DomainError("Only the order creator or trip organizer can verify this payment.")
+
+    if payment["status"] == "CAPTURED":
+        raise ConflictError("Payment order has already been captured.")
+    if payment["status"] in ("REFUNDED", "FAILED"):
+        raise ConflictError(f"Cannot capture payment in '{payment['status']}' state.")
+
+    if not verify_razorpay_signature(
+        payload.razorpay_order_id,
+        payload.razorpay_payment_id,
+        payload.razorpay_signature,
+    ):
+        payment_repo.mark_payment_failed(int(payment["payment_id"]), "Invalid HMAC-SHA256 signature")
+        raise DomainError("Invalid Razorpay HMAC-SHA256 signature.")
+
+    captured = payment_repo.capture_payment_atomic(
+        payment_id=int(payment["payment_id"]),
+        razorpay_payment_id=payload.razorpay_payment_id,
+        signature=payload.razorpay_signature,
+        payment_method=payload.payment_method,
+    )
+    if not captured:
+        raise ConflictError("Payment was concurrently captured or modified.")
+
+    return _finalize_captured_payment(
+        captured,
+        actor_user_id=actor_user_id,
+        execute_booking=payload.execute_booking,
+    )
+
+
+def handle_razorpay_webhook(raw_body: bytes, signature: str, event_payload: dict[str, Any]) -> dict[str, Any]:
+    if not verify_razorpay_webhook_signature(raw_body, signature):
+        raise DomainError("Invalid Razorpay webhook signature.")
+
+    event = str(event_payload.get("event") or "")
+    entity = (event_payload.get("payload") or {}).get("payment", {}).get("entity") or {}
+    order_id = str(entity.get("order_id") or "")
+    rzp_payment_id = str(entity.get("id") or "")
+
+    if not order_id:
+        return {"status": "ignored", "event": event}
+
+    payment = payment_repo.get_payment_by_order_id(order_id)
+    if not payment:
+        return {"status": "ignored", "reason": "order_not_found", "order_id": order_id}
+
+    if event in ("payment.captured", "order.paid"):
+        if payment["status"] == "CAPTURED":
+            return {"status": "already_captured", "payment_id": payment["payment_id"]}
+        if payment["status"] in ("REFUNDED", "FAILED"):
+            return {"status": "ignored", "reason": f"status_{payment['status']}"}
+        captured = payment_repo.capture_payment_atomic(
+            payment_id=int(payment["payment_id"]),
+            razorpay_payment_id=rzp_payment_id or f"pay_wh_{uuid.uuid4().hex[:10]}",
+            signature=signature,
+            payment_method=str(entity.get("method") or "Razorpay Webhook"),
+        )
+        if not captured:
+            return {"status": "already_captured", "payment_id": payment["payment_id"]}
+        res = _finalize_captured_payment(captured, actor_user_id=int(captured["user_id"]), execute_booking=True)
+        return {"status": "captured", **res}
+
+    if event == "payment.failed":
+        if payment["status"] in ("CREATED", "PENDING"):
+            reason = str(entity.get("error_description") or "Webhook reported payment failure")
+            payment_repo.mark_payment_failed(int(payment["payment_id"]), reason)
+        return {"status": "marked_failed", "order_id": order_id}
+
+    return {"status": "ignored", "event": event}
 
 
 def mark_order_failed(actor_user_id: int, payload: PaymentFailRequest) -> dict[str, Any]:

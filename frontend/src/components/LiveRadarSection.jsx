@@ -11,11 +11,11 @@ import { apiRequest } from '../api/client';
 import { openRazorpayCheckout } from '../api/payment';
 
 const PRESET_CITIES = [
-  { id: 'goa', name: 'Goa' },
-  { id: 'agra', name: 'Agra' },
-  { id: 'bengaluru', name: 'Bengaluru' },
-  { id: 'delhi', name: 'Delhi' },
-  { id: 'jaipur', name: 'Jaipur' },
+  { id: 'goa', name: 'Goa', iata: 'GOI' },
+  { id: 'agra', name: 'Agra', iata: 'AGR' },
+  { id: 'bengaluru', name: 'Bengaluru', iata: 'BLR' },
+  { id: 'delhi', name: 'Delhi', iata: 'DEL' },
+  { id: 'jaipur', name: 'Jaipur', iata: 'JAI' },
 ];
 
 export default function LiveRadarSection({ activeTripId, notify }) {
@@ -26,6 +26,10 @@ export default function LiveRadarSection({ activeTripId, notify }) {
   const [flightsData, setFlightsData] = useState(null);
   const [hotelsData, setHotelsData] = useState(null);
   const [weatherData, setWeatherData] = useState(null);
+  const [fareOrigin, setFareOrigin] = useState('DEL');
+  const [fareDate, setFareDate] = useState(() => new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10));
+  const [faresData, setFaresData] = useState(null);
+  const [faresLoading, setFaresLoading] = useState(false);
 
   const fetchLiveFeeds = useCallback(async (cityKey) => {
     setLoading(true);
@@ -61,6 +65,22 @@ export default function LiveRadarSection({ activeTripId, notify }) {
     e.preventDefault();
     if (!customCity.trim()) return;
     setSelectedCity(customCity.trim().toLowerCase());
+  }
+
+  async function handleCheckFares(e) {
+    if (e) e.preventDefault();
+    const destIata = PRESET_CITIES.find((c) => c.id === selectedCity)?.iata || 'GOI';
+    setFaresLoading(true);
+    try {
+      const res = await apiRequest(
+        `/api/radar/flight-prices?origin=${encodeURIComponent(fareOrigin)}&destination=${encodeURIComponent(destIata)}&outbound_date=${encodeURIComponent(fareDate)}`
+      );
+      setFaresData(res);
+    } catch (err) {
+      if (notify) notify('error', `Could not fetch INR fares: ${err.message}`);
+    } finally {
+      setFaresLoading(false);
+    }
   }
 
   async function handleBookHotel(hotel) {
@@ -213,6 +233,60 @@ export default function LiveRadarSection({ activeTripId, notify }) {
               {flightsData?.flights?.length || 0} found
             </span>
           </div>
+
+          <form onSubmit={handleCheckFares} className="rounded-xl bg-surface-soft p-3 border border-hairline flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Origin Airport"
+              value={fareOrigin}
+              onChange={(e) => setFareOrigin(e.target.value)}
+              className="text-xs font-mono bg-white border border-hairline rounded-lg px-2 py-1.5"
+            >
+              <option value="DEL">DEL (Delhi)</option>
+              <option value="BOM">BOM (Mumbai)</option>
+              <option value="BLR">BLR (Bengaluru)</option>
+              <option value="HYD">HYD (Hyderabad)</option>
+              <option value="MAA">MAA (Chennai)</option>
+            </select>
+            <input
+              type="date"
+              value={fareDate}
+              onChange={(e) => setFareDate(e.target.value)}
+              className="text-xs font-mono bg-white border border-hairline rounded-lg px-2 py-1.5"
+            />
+            <button
+              type="submit"
+              disabled={faresLoading}
+              className="btn-secondary text-xs py-1.5 px-3"
+            >
+              {faresLoading ? 'Checking...' : 'Check INR Fares'}
+            </button>
+          </form>
+
+          {faresData && (
+            <div className="rounded-xl border border-hairline bg-white p-3 space-y-2">
+              <div className="flex items-center justify-between text-[11px] font-mono text-black/60">
+                <span>{faresData.origin} -&gt; {faresData.destination} ({faresData.outbound_date})</span>
+                <span>{faresData.configured ? `${faresData.flights?.length || 0} fares` : 'Not configured'}</span>
+              </div>
+              {faresData.message && (
+                <p className="text-xs text-black/60">{faresData.message}</p>
+              )}
+              {(faresData.flights || []).slice(0, 5).map((f, i) => (
+                <div key={`${f.flight_number}-${i}`} className="flex items-center justify-between text-xs py-1.5 border-t border-hairline">
+                  <div>
+                    <span className="font-semibold text-black">{f.airline}</span>{' '}
+                    <span className="font-mono text-black/50">{f.flight_number}</span>
+                    <div className="text-[11px] text-black/50 font-mono">
+                      {f.departure_time} -&gt; {f.arrival_time} · {f.stops === 0 ? 'Non-stop' : `${f.stops} stop`}
+                    </div>
+                  </div>
+                  <span className="font-mono font-bold text-black">
+                    {f.price_inr ? `INR ${Number(f.price_inr).toLocaleString('en-IN')}` : 'N/A'}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
 
           <div className="space-y-3 max-h-[520px] overflow-y-auto pr-1">
             {(flightsData?.flights || []).map((flight, idx) => (

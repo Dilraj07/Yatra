@@ -44,6 +44,10 @@ class Settings(BaseSettings):
     liteapi_key: str = ""
     razorpay_key_id: str = ""
     razorpay_key_secret: str = ""
+    razorpay_webhook_secret: str = ""
+    serpapi_api_key: str = ""
+    clerk_secret_key: str = ""
+    allow_sandbox_fallback: bool = True
 
 
 settings = Settings()

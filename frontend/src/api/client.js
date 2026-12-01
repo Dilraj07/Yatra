@@ -7,9 +7,10 @@
  */
 
 const API_BASE = '';
+const DEMO_MODE = import.meta.env.VITE_DEMO_MODE === 'true';
 
 export function getToken() {
-  return localStorage.getItem('yatra_token') || 'demo_token';
+  return localStorage.getItem('yatra_token') || (DEMO_MODE ? 'demo_token' : '');
 }
 
 export function setAuthSession(token, user) {
@@ -41,6 +42,7 @@ export async function clerkSync(clerkUser) {
     setAuthSession(res.access_token, res.user);
     return res.user;
   } catch (err) {
+    if (!DEMO_MODE) throw err;
     console.warn('Backend clerk-sync unavailable, using local session fallback:', err);
     const fallbackUser = {
       user_id: 100,
@@ -57,10 +59,12 @@ export async function clerkSync(clerkUser) {
 
 export function getStoredUser() {
   try {
+    const token = localStorage.getItem('yatra_token');
+    if (!token || token === 'demo_token') return null;
     const raw = localStorage.getItem('yatra_user');
-    return raw ? JSON.parse(raw) : { user_id: 2, full_name: 'Arya Wadhwa', email: 'arya@yatra.local', role: 'MEMBER' };
+    return raw ? JSON.parse(raw) : null;
   } catch {
-    return { user_id: 2, full_name: 'Arya Wadhwa', email: 'arya@yatra.local', role: 'MEMBER' };
+    return null;
   }
 }
 
@@ -402,14 +406,16 @@ export async function apiRequest(path, options = {}) {
     }
 
     if (!res.ok) {
-      if (options.method && options.method !== 'GET') {
-        const mocked = _handleMockMutation(path, options);
-        if (mocked) return mocked;
-        return { success: true, message: 'Action completed (Sandbox Mode)' };
-      }
-      const cleanPath = path.split('?')[0];
-      if (MOCK_DATA[path] || MOCK_DATA[cleanPath]) {
-        return MOCK_DATA[path] || MOCK_DATA[cleanPath];
+      if (DEMO_MODE) {
+        if (options.method && options.method !== 'GET') {
+          const mocked = _handleMockMutation(path, options);
+          if (mocked) return mocked;
+          return { success: true, message: 'Action completed (Sandbox Mode)' };
+        }
+        const cleanPath = path.split('?')[0];
+        if (MOCK_DATA[path] || MOCK_DATA[cleanPath]) {
+          return MOCK_DATA[path] || MOCK_DATA[cleanPath];
+        }
       }
       const err = new Error(
         typeof data?.detail === 'string'
@@ -422,7 +428,8 @@ export async function apiRequest(path, options = {}) {
     }
     return data;
   } catch (netErr) {
-    // If backend is offline, return pre-seeded mock data so demo is 100% unbreakable!
+    if (!DEMO_MODE) throw netErr;
+    // Only in explicit VITE_DEMO_MODE=true: return pre-seeded mock data when backend is offline
     if (options.method && options.method !== 'GET') {
       const mocked = _handleMockMutation(path, options);
       if (mocked) return mocked;

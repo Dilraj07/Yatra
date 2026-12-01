@@ -231,8 +231,50 @@ def test_goal3_payment_lifecycle_hmac_saga_and_settlement():
             assert fin_after["settlements"] == []
 
             # 5) Summary & Refund lifecycle
-            summary = client.get(f"/api/payments/trip/{trip_id}").json()
+            assert client.get(f"/api/payments/trip/{trip_id}").status_code == 401
+            summary = client.get(f"/api/payments/trip/{trip_id}", headers=h1).json()
             assert abs(summary["total_captured_inr"] - (expected_total + 1000.0)) < 0.01
+
+            # 6) Razorpay Webhook signature verification & idempotency
+            import hashlib, hmac, json
+            wh_order = client.post(
+                "/api/payments/orders",
+                headers=h2,
+                json={
+                    "trip_id": trip_id,
+                    "purpose": "EXPENSE_SETTLEMENT",
+                    "payee_user_id": u1["user"]["user_id"],
+                    "amount_inr": 250.0,
+                    "payment_method": "UPI",
+                },
+            )
+            assert wh_order.status_code == 201, wh_order.text
+            wh_oid = wh_order.json()["order_id"]
+            wh_body = json.dumps({
+                "event": "payment.captured",
+                "payload": {"payment": {"entity": {"id": "pay_wh_001", "order_id": wh_oid, "method": "upi"}}},
+            }).encode("utf-8")
+            assert client.post(
+                "/api/payments/webhook",
+                content=wh_body,
+                headers={"X-Razorpay-Signature": "bad_sig", "Content-Type": "application/json"},
+            ).status_code == 400
+            wh_secret = (settings.razorpay_webhook_secret or settings.razorpay_key_secret or "yatra_rzp_test").encode("utf-8")
+            wh_sig = hmac.new(wh_secret, wh_body, hashlib.sha256).hexdigest()
+            wh_ok = client.post(
+                "/api/payments/webhook",
+                content=wh_body,
+                headers={"X-Razorpay-Signature": wh_sig, "Content-Type": "application/json"},
+            )
+            assert wh_ok.status_code == 200, wh_ok.text
+            assert wh_ok.json()["status"] == "captured"
+            wh_dup = client.post(
+                "/api/payments/webhook",
+                content=wh_body,
+                headers={"X-Razorpay-Signature": wh_sig, "Content-Type": "application/json"},
+            )
+            assert wh_dup.status_code == 200
+            assert wh_dup.json()["status"] == "already_captured"
 
             cap_payment_id = s_ver.json()["payment"]["payment_id"]
             rf_res = client.post(
