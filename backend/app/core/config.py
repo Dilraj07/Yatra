@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Literal
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -48,6 +49,13 @@ class Settings(BaseSettings):
     serpapi_api_key: str = ""
     clerk_secret_key: str = ""
     allow_sandbox_fallback: bool = True
+    chat_invite_base_url: str = "http://localhost:5173"
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_from: str = ""
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_security: Literal["starttls", "ssl", "none"] = "starttls"
 
     @field_validator("openai_api_key", "gemini_api_key", "clerk_secret_key", mode="before")
     @classmethod

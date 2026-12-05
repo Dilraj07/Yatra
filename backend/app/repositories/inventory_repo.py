@@ -253,6 +253,36 @@ def list_holds(limit: int = 50) -> list[dict[str, Any]]:
         return _LIVE_HOLDS[:limit]
 
 
+def list_trip_holds(trip_id: int) -> list[dict[str, Any]]:
+    with get_pg_conn() as conn:
+        return conn.execute(
+            """
+            SELECT sh.*, cs.circuit, p.name AS poi_name
+            FROM slot_hold sh LEFT JOIN itinerary_leg l ON l.leg_id = sh.leg_id
+            LEFT JOIN itinerary i ON i.itinerary_id = l.itinerary_id
+            JOIN capacity_slot cs ON cs.slot_id = sh.slot_id JOIN poi p ON p.poi_id = cs.poi_id
+            WHERE i.trip_id = %s OR (i.trip_id IS NULL AND EXISTS (
+                SELECT 1 FROM chat_plan_action pa WHERE pa.hold_id = sh.hold_id AND pa.trip_id = %s
+            )) ORDER BY sh.hold_id DESC
+            """, (trip_id, trip_id),
+        ).fetchall()
+
+
+def list_trip_slots(trip_id: int) -> list[dict[str, Any]]:
+    with get_pg_conn() as conn:
+        return conn.execute(
+            """
+            SELECT availability.*, l.leg_id, l.title AS leg_title, i.version AS itinerary_version
+            FROM itinerary_leg l JOIN itinerary i USING (itinerary_id)
+            JOIN slot_availability availability ON availability.slot_id = l.slot_id
+            WHERE i.itinerary_id = (
+                SELECT itinerary_id FROM itinerary WHERE trip_id = %s ORDER BY version DESC LIMIT 1
+            )
+            ORDER BY availability.window_start, l.leg_id
+            """, (trip_id,),
+        ).fetchall()
+
+
 def create_hold(slot_id: int, seats: int, leg_id: int | None) -> dict[str, Any]:
     try:
         with get_pg_conn() as conn:

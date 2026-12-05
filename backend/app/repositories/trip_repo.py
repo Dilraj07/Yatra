@@ -23,23 +23,25 @@ _LIVE_MEMBERS_STORE: list[dict[str, Any]] = [
 ]
 
 
-def list_trips() -> list[dict[str, Any]]:
-    try:
-        with get_pg_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
+def list_trips(user_id: int) -> list[dict[str, Any]]:
+    with get_pg_conn() as conn:
+        return conn.execute(
                     "SELECT t.trip_id, t.organizer_id, u.full_name AS organizer_name, t.title, "
                     "lower(t.travel_window) AS start_date, upper(t.travel_window) - 1 AS end_date, "
                     "t.quorum_pct, t.status, t.created_at, "
                     "(SELECT COUNT(*) FROM trip_member tm WHERE tm.trip_id = t.trip_id) AS member_count "
                     "FROM trip t JOIN app_user u ON u.user_id = t.organizer_id "
-                    "ORDER BY t.trip_id DESC"
-                )
-                return cur.fetchall()
-    except Exception:
-        trip = dict(_FALLBACK_TRIP)
-        trip["member_count"] = len(_LIVE_MEMBERS_STORE)
-        return [trip]
+                    "JOIN trip_member mine ON mine.trip_id = t.trip_id AND mine.user_id = %s "
+                    "ORDER BY t.trip_id DESC",
+                    (user_id,),
+        ).fetchall()
+
+
+def is_trip_member(trip_id: int, user_id: int) -> bool:
+    with get_pg_conn() as conn:
+        return conn.execute(
+            "SELECT 1 FROM trip_member WHERE trip_id = %s AND user_id = %s", (trip_id, user_id)
+        ).fetchone() is not None
 
 
 def create_trip_with_organizer(
@@ -71,39 +73,36 @@ def create_trip_with_organizer(
 
 
 def get_trip_detail(trip_id: int) -> dict[str, Any] | None:
-    try:
-        with get_pg_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT t.trip_id, t.organizer_id, u.full_name AS organizer_name, t.title, "
-                    "lower(t.travel_window) AS start_date, upper(t.travel_window) - 1 AS end_date, "
-                    "t.quorum_pct, t.status, t.created_at "
-                    "FROM trip t JOIN app_user u ON u.user_id = t.organizer_id "
-                    "WHERE t.trip_id = %s",
-                    (trip_id,),
-                )
-                trip = cur.fetchone()
-                if not trip:
-                    return None
+    with get_pg_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT t.trip_id, t.organizer_id, u.full_name AS organizer_name, t.title, "
+                "lower(t.travel_window) AS start_date, upper(t.travel_window) - 1 AS end_date, "
+                "t.quorum_pct, t.status, t.created_at "
+                "FROM trip t JOIN app_user u ON u.user_id = t.organizer_id "
+                "WHERE t.trip_id = %s",
+                (trip_id,),
+            )
+            trip = cur.fetchone()
+            if not trip:
+                return None
 
-                cur.execute(
-                    "SELECT tm.trip_id, tm.user_id, u.full_name, u.email, tm.role, tm.budget_ceiling, tm.joining_city, tm.joined_at "
-                    "FROM trip_member tm JOIN app_user u ON u.user_id = tm.user_id "
-                    "WHERE tm.trip_id = %s ORDER BY tm.role DESC, tm.user_id ASC",
-                    (trip_id,),
-                )
-                members = cur.fetchall()
+            cur.execute(
+                "SELECT tm.trip_id, tm.user_id, u.full_name, u.email, tm.role, tm.budget_ceiling, tm.joining_city, tm.joined_at "
+                "FROM trip_member tm JOIN app_user u ON u.user_id = tm.user_id "
+                "WHERE tm.trip_id = %s ORDER BY tm.role DESC, tm.user_id ASC",
+                (trip_id,),
+            )
+            members = cur.fetchall()
 
-                cur.execute(
-                    "SELECT mc.*, u.full_name "
-                    "FROM member_constraint mc JOIN app_user u ON u.user_id = mc.user_id "
-                    "WHERE mc.trip_id = %s ORDER BY mc.constraint_id DESC",
-                    (trip_id,),
-                )
-                constraints = cur.fetchall()
-                return {"trip": trip, "members": members, "constraints": constraints}
-    except Exception:
-        return {"trip": _FALLBACK_TRIP, "members": list(_LIVE_MEMBERS_STORE), "constraints": []}
+            cur.execute(
+                "SELECT mc.*, u.full_name "
+                "FROM member_constraint mc JOIN app_user u ON u.user_id = mc.user_id "
+                "WHERE mc.trip_id = %s ORDER BY mc.constraint_id DESC",
+                (trip_id,),
+            )
+            constraints = cur.fetchall()
+            return {"trip": trip, "members": members, "constraints": constraints}
 
 
 def get_trip(trip_id: int) -> dict[str, Any] | None:

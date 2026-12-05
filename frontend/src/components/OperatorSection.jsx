@@ -1,147 +1,82 @@
 import React, { useState } from 'react';
-import { Lock, CreditCard, CheckCircle2 } from 'lucide-react';
 import { apiRequest } from '../api/client';
-import { openRazorpayCheckout } from '../api/payment';
 
-export default function OperatorSection({ slots, holds, onRefresh, notify }) {
-  const [holdSeatsMap, setHoldSeatsMap] = useState({});
-  const [lastPayment, setLastPayment] = useState(null);
+export default function OperatorSection({ slots, holds, activeTripId, memberCount, onRefresh, onOpenBookings, notify }) {
+  const [seatsByLeg, setSeatsByLeg] = useState({});
+  const [pending, setPending] = useState(null);
 
-  function handleBuyWithRazorpay(slot) {
-    const seats = Number(holdSeatsMap[slot.slot_id] || 5);
-    const unitPrice = Number(slot.price_inr || 750);
-    const totalAmount = seats * unitPrice;
-
-    openRazorpayCheckout({
-      amountInr: totalAmount,
-      title: `${slot.poi_name} — Timed Entry`,
-      description: `${slot.circuit} · ${seats} tickets @ ₹${unitPrice.toLocaleString()}`,
-      onSuccess: async (paymentDetails) => {
-        setLastPayment(paymentDetails);
-        try {
-          await apiRequest('/api/inventory/holds', {
-            method: 'POST',
-            body: JSON.stringify({ slot_id: slot.slot_id, seats }),
-          });
-          notify(
-            'success',
-            `Booked ${seats} tickets for ₹${totalAmount.toLocaleString()} (${paymentDetails.payment_id}).`
-          );
-          if (onRefresh) onRefresh();
-        } catch (err) {
-          notify(
-            'success',
-            `Payment ₹${totalAmount.toLocaleString()} confirmed (${paymentDetails.payment_id}).`
-          );
-        }
-      },
-      onFailure: (err) => {
-        notify(
-          'error',
-          `Payment failed (${err.description || 'Declined'}).`
-        );
-      },
-    });
-  }
-
-  async function handleHold(slotId) {
-    const seats = Number(holdSeatsMap[slotId] || 5);
+  async function reserve(slot, seats) {
+    setPending(`leg-${slot.leg_id}`);
     try {
       await apiRequest('/api/inventory/holds', {
         method: 'POST',
-        body: JSON.stringify({ slot_id: slotId, seats }),
+        body: JSON.stringify({ slot_id: slot.slot_id, leg_id: slot.leg_id, seats }),
       });
-      notify('success', `Reserved ${seats} tickets.`);
-      onRefresh();
+      notify('success', `Reserved ${seats} ${seats === 1 ? 'seat' : 'seats'} for this trip.`);
+      await onRefresh(activeTripId);
     } catch (err) {
       notify('error', err.message, err.pgDetail);
+    } finally {
+      setPending(null);
     }
   }
 
-  async function handleRelease(holdId) {
+  async function release(holdId) {
+    setPending(`hold-${holdId}`);
     try {
       await apiRequest(`/api/inventory/holds/${holdId}/release`, { method: 'POST' });
-      notify('success', 'Reservation cancelled.');
-      onRefresh();
+      notify('success', 'Reservation released.');
+      await onRefresh(activeTripId);
     } catch (err) {
       notify('error', err.message, err.pgDetail);
+    } finally {
+      setPending(null);
     }
   }
 
   return (
-    <div className="color-block bg-block-coral space-y-6">
-      <div>
+    <div className="color-block bg-block-coral space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="display-lg">Entry Tickets</h2>
-        <p className="text-xs text-ink/70 mt-1">Reserve or buy timed entry passes for sights and monuments.</p>
+        <button type="button" className="btn-secondary" onClick={onOpenBookings}>Open Bookings & Pay</button>
       </div>
-
-      <div className="space-y-4">
-        <div className="editorial-card space-y-2.5">
-          {slots.map((s) => (
-            <div key={s.slot_id} className="rounded-md bg-surface-soft p-3.5 flex flex-wrap items-center justify-between gap-3">
+      <section className="editorial-card space-y-3">
+        <h3 className="font-bold">Timed entry on the current itinerary</h3>
+        {!slots.length && <p className="text-sm text-black/60">Add a timed-entry attraction to this trip’s itinerary to reserve seats.</p>}
+        {slots.map((slot) => {
+          const seats = Number(seatsByLeg[slot.leg_id] ?? memberCount);
+          const existing = holds.find((hold) => hold.leg_id === slot.leg_id && ['HELD', 'CONFIRMED'].includes(hold.state));
+          const remaining = Number(slot.seats_remaining ?? slot.capacity_total - slot.seats_taken);
+          const departure = slot.window_start && new Date(slot.window_start).toLocaleString('en-IN');
+          return (
+            <form key={slot.leg_id} onSubmit={(event) => { event.preventDefault(); reserve(slot, seats); }} className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-hairline bg-surface-soft p-3">
               <div>
-                <div className="font-bold text-sm">{s.poi_name} · {s.circuit}</div>
-                <div className="text-xs font-mono">{s.city} · ₹{Number(s.price_inr).toLocaleString()}</div>
+                <div className="text-sm font-semibold">{slot.leg_title || slot.poi_name}</div>
+                <p className="text-xs text-black/65">{departure} · ₹{Number(slot.price_inr).toLocaleString('en-IN')} per seat · {remaining} available</p>
               </div>
-              <div className="flex items-center gap-2">
-                <span className="caption-mono px-2.5 py-1 rounded-pill bg-canvas border border-hairline">
-                  {s.seats_taken}/{s.capacity_total}
-                </span>
-                <input
-                  type="number"
-                  min="1"
-                  className="w-16 field-input py-1 px-2 text-sm text-center"
-                  value={holdSeatsMap[s.slot_id] ?? 5}
-                  onChange={(e) => setHoldSeatsMap({ ...holdSeatsMap, [s.slot_id]: e.target.value })}
-                />
-                <button onClick={() => handleHold(s.slot_id)} className="btn-secondary text-xs py-1.5 px-3">
-                  <Lock className="w-3.5 h-3.5" /> Reserve
+              {existing ? <span className="text-xs font-semibold">{existing.seats} {existing.state === 'CONFIRMED' ? 'confirmed' : 'held'}</span> : <div className="flex items-center gap-2">
+                <input aria-label={`Seats for ${slot.poi_name}`} type="number" min="1" max={Math.max(remaining, 1)} value={seatsByLeg[slot.leg_id] ?? memberCount} onChange={(event) => setSeatsByLeg((previous) => ({ ...previous, [slot.leg_id]: event.target.value }))} className="field-input w-16 text-center" />
+                <button type="submit" className="btn-primary" disabled={Boolean(pending) || !Number.isInteger(seats) || seats < 1 || seats > remaining}>
+                  {pending === `leg-${slot.leg_id}` ? 'Reserving…' : 'Reserve seats'}
                 </button>
-                <button
-                  onClick={() => handleBuyWithRazorpay(s)}
-                  className="bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs py-1.5 px-3 rounded flex items-center gap-1.5 transition-all shadow-xs active:scale-95 cursor-pointer"
-                >
-                  <CreditCard className="w-3.5 h-3.5" /> Buy Ticket
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
-
-        {lastPayment && (
-          <div className="rounded-lg bg-emerald-950/80 border border-emerald-500/40 p-4 text-emerald-100 flex items-center justify-between gap-3 animate-in fade-in">
+              </div>}
+            </form>
+          );
+        })}
+      </section>
+      <section className="editorial-card space-y-3">
+        <h3 className="font-bold">Trip reservations</h3>
+        {!holds.length && <p className="text-sm text-black/60">This trip has no reservations yet.</p>}
+        {holds.map((hold) => (
+          <div key={hold.hold_id} className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline py-2 text-sm">
+            <div><span className="font-semibold">{hold.poi_name}</span> · {hold.circuit} · {hold.seats} seats</div>
             <div className="flex items-center gap-3">
-              <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
-              <div>
-                <div className="font-bold text-sm text-white">Tickets Confirmed</div>
-                <div className="text-xs font-mono text-emerald-300">
-                  Payment ID: {lastPayment.payment_id} · ₹{Number(lastPayment.amount_inr).toLocaleString()}
-                </div>
-              </div>
+              <span className="text-xs font-semibold">{hold.state}</span>
+              {hold.state === 'HELD' && <button type="button" onClick={() => release(hold.hold_id)} className="btn-secondary" disabled={Boolean(pending)}>Release</button>}
             </div>
-            <button
-              onClick={() => setLastPayment(null)}
-              className="text-xs text-emerald-300 hover:text-white px-2 py-1 rounded bg-emerald-900/50"
-            >
-              Dismiss
-            </button>
           </div>
-        )}
-
-        {holds.length > 0 && (
-          <div className="editorial-card space-y-2">
-            <span className="caption-mono">YOUR RESERVATIONS</span>
-            {holds.slice(0, 5).map((h) => (
-              <div key={h.hold_id} className="flex justify-between items-center text-sm py-1.5 border-b border-hairline-soft">
-                <span>{h.poi_name} ({h.seats} tickets) · {h.state}</span>
-                {h.state === 'HELD' && (
-                  <button onClick={() => handleRelease(h.hold_id)} className="btn-secondary text-xs py-1 px-3">Cancel</button>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+        ))}
+      </section>
     </div>
   );
 }

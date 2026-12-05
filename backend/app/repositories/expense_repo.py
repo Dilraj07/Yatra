@@ -65,30 +65,27 @@ _LIVE_BALANCES: list[dict[str, Any]] = [
 
 
 def list_trip_expenses_and_balances(trip_id: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    try:
-        with get_pg_conn() as conn:
-            with conn.cursor() as cur:
+    with get_pg_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT e.*, u.full_name AS payer_name "
+                "FROM expense e JOIN app_user u ON u.user_id = e.payer_id "
+                "WHERE e.trip_id = %s ORDER BY e.expense_id DESC",
+                (trip_id,),
+            )
+            expenses = cur.fetchall()
+            for exp in expenses:
                 cur.execute(
-                    "SELECT e.*, u.full_name AS payer_name "
-                    "FROM expense e JOIN app_user u ON u.user_id = e.payer_id "
-                    "WHERE e.trip_id = %s ORDER BY e.expense_id DESC",
-                    (trip_id,),
+                    "SELECT le.entry_id, le.user_id, u.full_name, le.amount_inr "
+                    "FROM ledger_entry le JOIN app_user u ON u.user_id = le.user_id "
+                    "WHERE le.expense_id = %s ORDER BY le.amount_inr DESC",
+                    (exp["expense_id"],),
                 )
-                expenses = cur.fetchall()
-                for exp in expenses:
-                    cur.execute(
-                        "SELECT le.entry_id, le.user_id, u.full_name, le.amount_inr "
-                        "FROM ledger_entry le JOIN app_user u ON u.user_id = le.user_id "
-                        "WHERE le.expense_id = %s ORDER BY le.amount_inr DESC",
-                        (exp["expense_id"],),
-                    )
-                    exp["ledger_entries"] = cur.fetchall()
+                exp["ledger_entries"] = cur.fetchall()
 
-                cur.execute("SELECT * FROM member_balance WHERE trip_id = %s ORDER BY net_balance_inr DESC", (trip_id,))
-                balances = cur.fetchall()
-                return expenses, balances
-    except Exception:
-        return list(_LIVE_EXPENSES), list(_LIVE_BALANCES)
+            cur.execute("SELECT * FROM member_balance WHERE trip_id = %s ORDER BY net_balance_inr DESC", (trip_id,))
+            balances = cur.fetchall()
+            return expenses, balances
 
 
 def list_trip_member_ids(trip_id: int) -> list[int]:

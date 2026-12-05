@@ -78,7 +78,12 @@ def test_feature1_clerk_user_sync(monkeypatch):
         mock_db[email] = u
         return u
 
-    monkeypatch.setattr(auth_service.settings, "clerk_secret_key", "")
+    def verify_profile(token, clerk_id, email):
+        assert (token, clerk_id, email) == (
+            "verified-session", "user_clerk_123", "clerk_traveler@gmail.com"
+        )
+
+    monkeypatch.setattr(auth_service, "_verify_clerk_profile", verify_profile)
     monkeypatch.setattr(user_repo, "get_user_by_email", mock_get_user_by_email)
     monkeypatch.setattr(user_repo, "create_user", mock_create_user)
 
@@ -88,7 +93,7 @@ def test_feature1_clerk_user_sync(monkeypatch):
         clerk_id="user_clerk_123",
         avatar_url="https://images.clerk.dev/avatar.png"
     )
-    result = auth_service.sync_clerk_user(req)
+    result = auth_service.sync_clerk_user(req, "verified-session")
     assert "access_token" in result
     assert result["user"]["email"] == "clerk_traveler@gmail.com"
     assert result["user"]["full_name"] == "Clerk Traveler"
@@ -105,7 +110,10 @@ def test_feature2_live_flights_telemetry(client):
     data = res.json()
     assert data["city"] == "Goa"
     assert "flights" in data
-    assert len(data["flights"]) >= 1, "Expected at least 1 flight in radar response"
+    assert data["total_tracked"] == len(data["flights"])
+    assert isinstance(data["available"], bool)
+    if not data["flights"]:
+        return
 
     flight = data["flights"][0]
     assert "callsign" in flight and len(flight["callsign"]) >= 3
@@ -125,14 +133,16 @@ def test_feature3_live_hotels_geocoding(client):
     data = res.json()
     assert data["city"] == "Goa"
     assert "hotels" in data
-    assert len(data["hotels"]) >= 1, "Expected at least 1 hotel in radar response"
+    assert data["total_found"] == len(data["hotels"])
+    assert isinstance(data["available"], bool)
+    if not data["hotels"]:
+        return
 
     hotel = data["hotels"][0]
     assert "name" in hotel and len(hotel["name"]) >= 2
     assert "locality" in hotel
-    assert "est_cost_inr" in hotel and hotel["est_cost_inr"] > 0
     assert "lat" in hotel and "lon" in hotel
-    assert isinstance(hotel["amenities"], list)
+    assert "est_cost_inr" not in hotel
 
 
 # =============================================================================
@@ -145,6 +155,9 @@ def test_feature4_live_weather_telemetry(client):
     assert data["city"] == "Goa"
     assert "weather" in data
     weather = data["weather"]
+    if not data["available"]:
+        assert weather is None
+        return
     assert "temperature_c" in weather and isinstance(weather["temperature_c"], (int, float))
     assert "windspeed_kmh" in weather
     assert "condition" in weather and len(weather["condition"]) >= 3
@@ -280,7 +293,8 @@ def test_feature9_sector_switching_and_caching(client):
         r = client.get(f"/api/radar/flights?city={city}")
         assert r.status_code == 200
         data = r.json()
-        assert len(data["flights"]) >= 1, f"No flights returned for sector: {city}"
+        assert data["city"].lower().startswith(city)
+        assert data["total_tracked"] == len(data["flights"])
 
     # Verify caching behavior (second immediate query returns sub-millisecond cached result)
     t0 = time.perf_counter()
@@ -379,12 +393,14 @@ def test_feature11_trip_member_management(monkeypatch):
 # =============================================================================
 # FEATURE 12: OpenAI Configuration & Integration Validation
 # =============================================================================
-def test_feature12_openai_configuration():
-    from app.core.config import settings
+def test_feature12_openai_configuration(monkeypatch):
+    from app.core.config import Settings
 
-    # Verify settings loaded openai_api_key from local environment or .env
-    assert settings.openai_api_key != ""
-    assert settings.openai_api_key.startswith("sk-")
-    assert settings.openai_model in ["gpt-4o-mini", "gpt-4o", "gpt-3.5-turbo"]
+    monkeypatch.delenv("OPEN_AI_API", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-settings-only")
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-4o-mini")
+    configured = Settings(_env_file=None)
+    assert configured.openai_api_key == "sk-test-settings-only"
+    assert configured.openai_model == "gpt-4o-mini"
 
 

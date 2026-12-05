@@ -2,12 +2,14 @@ from concurrent.futures import ThreadPoolExecutor
 import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from uuid import uuid4
 
 import psycopg
 from fastapi.testclient import TestClient
 
 from app.core.config import settings
 from app.main import app
+from app.services import chat_invite_email
 
 
 def _login(client: TestClient, email: str, password: str = "yatra123") -> dict:
@@ -35,6 +37,81 @@ def _cleanup_conversations(conv_ids: list[int], leg_ids: list[int] | None = None
         target = upload_root / str(cid)
         if target.exists():
             shutil.rmtree(target, ignore_errors=True)
+
+
+def test_new_account_email_invite_paged_history_and_sender_identity(monkeypatch):
+    unique_id = uuid4().hex
+    passwords = "test-only-password"
+    emails = [f"yatra-{unique_id}-{i}@example.com" for i in range(3)]
+    accounts = []
+    conversations = []
+    sent = []
+    monkeypatch.setattr(settings, "smtp_host", "localhost")
+    monkeypatch.setattr(settings, "smtp_from", "invitations@example.com")
+    monkeypatch.setattr(chat_invite_email, "send_group_invitation", lambda *args: sent.append(args))
+
+    def register(client, index):
+        result = client.post("/api/auth/register", json={
+            "email": emails[index], "password": passwords, "full_name": f"Audit Traveler {index}", "home_city": "Bengaluru",
+        })
+        assert result.status_code == 201, result.text
+        account = result.json()
+        accounts.append(account["user"]["user_id"])
+        return _auth_headers(account["access_token"])
+
+    try:
+        with TestClient(app) as client:
+            owner = register(client, 0)
+            outsider = register(client, 1)
+            result = client.post("/api/chat/conversations", headers=owner, json={"title": f"Chat audit {unique_id}"})
+            assert result.status_code == 201, result.text
+            group = result.json()["conversation"]
+            assert group["agent_mode"] == "OBSERVE"
+            group_id = group["conversation_id"]
+            conversations.append(group_id)
+            base = f"/api/chat/conversations/{group_id}"
+
+            result = client.post(f"{base}/invitations", headers=owner, json={"invited_email": emails[2]})
+            assert result.status_code == 201, result.text
+            invitation = result.json()["invitation"]
+            code = invitation["invite_code"]
+            assert sent == [(emails[2], group["title"], "Audit Traveler 0", code)]
+            assert client.get(f"{base}/messages", headers=outsider).status_code == 403
+            assert client.post(f"/api/chat/invitations/code/{code}/join", headers=outsider).status_code == 403
+
+            invitee = register(client, 2)
+            assert client.get("/api/chat/invitations", headers=invitee).json()["invitations"] == []
+            assert client.post(f"/api/chat/invitations/{invitation['invitation_id']}/respond", headers=invitee, json={"action": "ACCEPT"}).status_code == 403
+            result = client.post(f"/api/chat/invitations/code/{code}/join", headers=invitee)
+            assert result.status_code == 200, result.text
+
+            message_ids = []
+            for index, headers in enumerate((owner, invitee, owner, invitee, owner)):
+                result = client.post(f"{base}/messages", headers=headers, json={"body": f"History {index}"})
+                assert result.status_code == 201, result.text
+                assert result.json()["agent_message"] is None
+                message = result.json()["message"]
+                assert message["sender_id"] == accounts[0 if index % 2 == 0 else 2]
+                message_ids.append(message["message_id"])
+
+            # Read from a new account session and a new app lifecycle.
+        with TestClient(app) as client:
+            session = _login(client, emails[2], passwords)
+            invitee = _auth_headers(session["token"])
+            latest = client.get(f"{base}/messages", headers=invitee, params={"limit": 2}).json()
+            assert latest["has_more"]
+            assert [m["message_id"] for m in latest["messages"]] == message_ids[-2:]
+            first = client.get(f"{base}/messages", headers=invitee, params={"before_id": message_ids[-2]}).json()
+            assert set(message_ids[:-2]).issubset(m["message_id"] for m in first["messages"])
+            catch_up = client.get(f"{base}/messages", headers=invitee, params={"after_id": message_ids[0], "limit": 2}).json()
+            assert catch_up["has_more"]
+            assert [m["message_id"] for m in catch_up["messages"]] == message_ids[1:3]
+            assert client.post(f"{base}/messages", headers=invitee, json={"body": "@copilot summarize"}).json()["agent_message"]
+    finally:
+        _cleanup_conversations(conversations)
+        if accounts:
+            with psycopg.connect(settings.database_url) as conn:
+                conn.execute("DELETE FROM app_user WHERE user_id = ANY(%s)", (accounts,))
 
 
 def test_chat_persistence_receipts_search_pin_bookmark_forward():
@@ -412,10 +489,10 @@ def test_realtime_live_messaging_and_attachments():
             assert client.get(att["url"], headers=h4).status_code == 403
 
             # Connect two live realtime clients for User 1 & User 2
-            with client.websocket_connect(f"/api/chat/live?token={u1['token']}") as sock1:
+            with client.websocket_connect("/api/chat/live", subprotocols=["yatra.chat", f"bearer.{u1['token']}"]) as sock1:
                 init1 = sock1.receive_json()
                 assert init1["event"] == "connected"
-                with client.websocket_connect(f"/api/chat/live?token={u2['token']}") as sock2:
+                with client.websocket_connect("/api/chat/live", subprotocols=["yatra.chat", f"bearer.{u2['token']}"]) as sock2:
                     init2 = sock2.receive_json()
                     assert init2["event"] == "connected"
                     assert u1["user"]["user_id"] in init2["data"]["online_user_ids"]

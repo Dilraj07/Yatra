@@ -10,7 +10,7 @@ from app.schemas.payment import (
     PaymentRefundRequest,
     PaymentVerifyRequest,
 )
-from app.services import payment_service
+from app.services import payment_service, trip_service
 
 router = APIRouter(prefix="/api/payments", tags=["7.0 Payment Gateway & Settlement"])
 
@@ -21,7 +21,7 @@ def _uid(current_user: dict[str, Any]) -> int:
 
 @router.get("/trip/{trip_id}")
 def get_trip_payments(trip_id: int, current_user: dict[str, Any] = Depends(get_current_user)):
-    payment_service._require_trip_member(trip_id, _uid(current_user))
+    trip_service.require_trip_member(trip_id, current_user)
     return payment_service.get_trip_payment_summary(trip_id)
 
 

@@ -382,7 +382,7 @@ def process_incoming_message(
     mode = conversation.get("agent_mode", "ACTIVE")
     body = message.get("body") or ""
     lower = body.lower()
-    explicit_invoke = any(tok in lower for tok in ["@copilot", "@agent", "yatra copilot"])
+    explicit_invoke = bool(re.search(r"(?<![\w@])@(?:copilot|agent)\b", lower))
 
     # Delegate trip-plan orchestration (spots, tickets, full plan, group acceptance)
     if mode == "ACTIVE" or explicit_invoke:
@@ -421,7 +421,8 @@ def process_incoming_message(
     )
 
     analysis = heuristic
-    if not os.environ.get("PYTEST_CURRENT_TEST") and (settings.openai_api_key or settings.gemini_api_key):
+    use_model = explicit_invoke or (mode == "ACTIVE" and heuristic.get("should_reply"))
+    if use_model and not os.environ.get("PYTEST_CURRENT_TEST") and (settings.openai_api_key or settings.gemini_api_key):
         llm_res = _llm_analyze(
             text=body,
             sender_name=sender_name,

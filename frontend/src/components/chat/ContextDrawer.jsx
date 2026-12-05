@@ -87,6 +87,8 @@ export default function ContextDrawer({
   const [groupDesc, setGroupDesc] = useState('');
   const [addUserId, setAddUserId] = useState('');
   const [copiedCode, setCopiedCode] = useState('');
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [sendingInvite, setSendingInvite] = useState(false);
   const [summarizing, setSummarizing] = useState(false);
   const [planPrompt, setPlanPrompt] = useState('');
   const [planBusy, setPlanBusy] = useState(false);
@@ -261,15 +263,31 @@ export default function ContextDrawer({
         max_uses: 10,
       });
       const code = res?.invitation?.invite_code;
+      await onRefreshInvitations();
       if (code) {
-        navigator.clipboard?.writeText(code);
+        await navigator.clipboard.writeText(code);
         setCopiedCode(code);
         setTimeout(() => setCopiedCode(''), 2000);
       }
-      await onRefreshInvitations();
       onSuccessNotice?.('Invite code copied.');
     } catch (err) {
       onError?.(err.message);
+    }
+  }
+
+  async function handleEmailInvite(event) {
+    event.preventDefault();
+    if (!inviteEmail.trim() || sendingInvite) return;
+    setSendingInvite(true);
+    try {
+      await chatApi.createInvitation(conversation.conversation_id, { invited_email: inviteEmail.trim() });
+      setInviteEmail('');
+      onSuccessNotice?.('Email invitation sent.');
+      await onRefreshInvitations();
+    } catch (err) {
+      onError?.(err.message);
+    } finally {
+      setSendingInvite(false);
     }
   }
 
@@ -1034,7 +1052,7 @@ export default function ContextDrawer({
             </div>
 
             {/* Clean Add / Invite Controls (Zero Overflow) */}
-            {conversation.kind === 'GROUP' && canManageMembers && (
+            {conversation.kind !== 'DIRECT' && canManageMembers && (
               <div className="p-3.5 bg-surface-soft border border-hairline rounded-xl space-y-2.5">
                 <div className="flex items-center gap-1.5 text-xs font-bold text-black">
                   <UserPlus className="w-3.5 h-3.5" />
@@ -1065,6 +1083,21 @@ export default function ContextDrawer({
                   </form>
                 )}
 
+                <form onSubmit={handleEmailInvite} className="flex items-center gap-2">
+                  <input
+                    type="email"
+                    aria-label="Invite by email"
+                    placeholder="teammate@example.com"
+                    value={inviteEmail}
+                    onChange={(event) => setInviteEmail(event.target.value)}
+                    required
+                    className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-white border border-hairline rounded-lg"
+                  />
+                  <button type="submit" disabled={sendingInvite || !inviteEmail.trim()} className="px-3 py-1.5 rounded-pill bg-black text-white text-xs font-semibold disabled:opacity-40 shrink-0">
+                    {sendingInvite ? 'Sending…' : 'Send invite'}
+                  </button>
+                </form>
+
                 <button
                   type="button"
                   onClick={handleGenerateInviteCode}
@@ -1093,14 +1126,17 @@ export default function ContextDrawer({
                           key={inv.invitation_id}
                           className="px-2.5 py-1.5 bg-white border border-hairline rounded-lg flex items-center justify-between text-[11px]"
                         >
-                          <span className="font-mono font-bold text-black">{inv.invite_code}</span>
+                          <span className="truncate font-semibold text-black">{inv.invited_email || inv.invite_code}</span>
                           <div className="flex items-center gap-2">
                             <button
                               type="button"
-                              onClick={() => {
-                                navigator.clipboard?.writeText(inv.invite_code);
-                                setCopiedCode(inv.invite_code);
-                                setTimeout(() => setCopiedCode(''), 1500);
+                              onClick={async () => {
+                                try {
+                                  await navigator.clipboard.writeText(inv.invite_code);
+                                  onSuccessNotice?.('Invite code copied.');
+                                } catch (err) {
+                                  onError?.(err.message || 'Could not copy the invite code.');
+                                }
                               }}
                               className="text-black/60 hover:text-black"
                               title="Copy"

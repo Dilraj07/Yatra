@@ -81,25 +81,45 @@ _LIVE_SAGAS: list[dict[str, Any]] = [
 
 
 def list_trip_sagas(trip_id: int) -> list[dict[str, Any]]:
-    try:
-        with get_pg_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT bs.*, i.version AS itinerary_version, i.summary "
-                    "FROM booking_saga bs "
-                    "JOIN itinerary i ON i.itinerary_id = bs.itinerary_id "
-                    "WHERE i.trip_id = %s ORDER BY bs.saga_id DESC",
-                    (trip_id,),
-                )
-                sagas = cur.fetchall()
-                for s in sagas:
-                    cur.execute("SELECT * FROM saga_step WHERE saga_id = %s ORDER BY seq ASC", (s["saga_id"],))
-                    s["steps"] = cur.fetchall()
-                    cur.execute("SELECT * FROM payment WHERE saga_id = %s ORDER BY payment_id DESC", (s["saga_id"],))
-                    s["payments"] = cur.fetchall()
-                return sagas
-    except Exception:
-        return [s for s in _LIVE_SAGAS if s.get("trip_id") == trip_id or trip_id == 1]
+    with get_pg_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT bs.*, i.version AS itinerary_version, i.summary "
+                "FROM booking_saga bs "
+                "JOIN itinerary i ON i.itinerary_id = bs.itinerary_id "
+                "WHERE i.trip_id = %s ORDER BY bs.saga_id DESC",
+                (trip_id,),
+            )
+            sagas = cur.fetchall()
+            for s in sagas:
+                cur.execute("SELECT * FROM saga_step WHERE saga_id = %s ORDER BY seq ASC", (s["saga_id"],))
+                s["steps"] = cur.fetchall()
+                cur.execute("SELECT * FROM payment WHERE saga_id = %s ORDER BY payment_id DESC", (s["saga_id"],))
+                s["payments"] = cur.fetchall()
+            return sagas
+
+
+def check_booking_capacity(legs: list[dict[str, Any]], member_count: int) -> None:
+    seats_needed: dict[int, int] = {}
+    with get_pg_conn() as conn:
+        for leg in legs:
+            slot_id = leg.get("slot_id")
+            if slot_id is None:
+                continue
+            slot = conn.execute(
+                """
+                SELECT capacity_total - seats_taken AS available,
+                       EXISTS (SELECT 1 FROM slot_hold WHERE leg_id = %s AND slot_id = %s AND state = 'HELD') AS held
+                FROM capacity_slot WHERE slot_id = %s
+                """,
+                (leg["leg_id"], slot_id, slot_id),
+            ).fetchone()
+            if not slot:
+                raise ConflictError("A timed-entry slot on this plan is no longer available.")
+            if not slot["held"]:
+                seats_needed[slot_id] = seats_needed.get(slot_id, 0) + int((leg.get("supplier_meta") or {}).get("seats", member_count))
+                if seats_needed[slot_id] > slot["available"]:
+                    raise ConflictError("A timed-entry slot on this plan has too few seats. Update the slot before paying.")
 
 
 def execute_booking_saga(
@@ -524,8 +544,10 @@ def _run_postgres_saga(
         return _fetch_saga_detail(saga_id, rolled_back=False, failure_reason=None)
 
     except Exception as exc:
-        _compensate_saga(saga_id, trip_id, completed_steps, payment_record, str(exc))
-        return _fetch_saga_detail(saga_id, rolled_back=True, failure_reason=str(exc))
+        constraint = getattr(getattr(exc, "diag", None), "constraint_name", None)
+        reason = "There are no longer enough seats in a timed-entry slot." if constraint == "chk_capacity_no_oversell" else str(exc)
+        _compensate_saga(saga_id, trip_id, completed_steps, payment_record if existing_payment_id is None else None, reason)
+        return _fetch_saga_detail(saga_id, rolled_back=True, failure_reason=reason)
 
 
 def _compensate_saga(

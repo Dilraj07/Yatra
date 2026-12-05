@@ -29,57 +29,46 @@ _LIVE_PROPOSALS: list[dict[str, Any]] = [
 
 
 def list_proposals(trip_id: int) -> list[dict[str, Any]] | None:
-    try:
-        with get_pg_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT t.quorum_pct, (SELECT COUNT(*) FROM trip_member WHERE trip_id = t.trip_id) AS member_count "
-                    "FROM trip t WHERE t.trip_id = %s",
-                    (trip_id,),
-                )
-                tinfo = cur.fetchone()
-                if not tinfo:
-                    return None
+    with get_pg_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT t.quorum_pct, (SELECT COUNT(*) FROM trip_member WHERE trip_id = t.trip_id) AS member_count "
+                "FROM trip t WHERE t.trip_id = %s",
+                (trip_id,),
+            )
+            tinfo = cur.fetchone()
+            if not tinfo:
+                return None
 
-                required_votes = math.ceil((tinfo["member_count"] * tinfo["quorum_pct"]) / 100.0) if tinfo["member_count"] else 1
+            required_votes = math.ceil((tinfo["member_count"] * tinfo["quorum_pct"]) / 100.0) if tinfo["member_count"] else 1
+            cur.execute(
+                "SELECT p.proposal_id, p.trip_id, p.itinerary_id, i.version AS itinerary_version, "
+                "i.status AS itinerary_status, i.summary AS itinerary_summary, p.status, "
+                "lower(p.voting_window) AS window_start, upper(p.voting_window) AS window_end, "
+                "u.full_name AS raised_by_name "
+                "FROM proposal p "
+                "JOIN itinerary i ON i.itinerary_id = p.itinerary_id "
+                "JOIN app_user u ON u.user_id = p.raised_by "
+                "WHERE p.trip_id = %s ORDER BY p.proposal_id DESC",
+                (trip_id,),
+            )
+            proposals = cur.fetchall()
+            for prop in proposals:
                 cur.execute(
-                    "SELECT p.proposal_id, p.trip_id, p.itinerary_id, i.version AS itinerary_version, "
-                    "i.status AS itinerary_status, i.summary AS itinerary_summary, p.status, "
-                    "lower(p.voting_window) AS window_start, upper(p.voting_window) AS window_end, "
-                    "u.full_name AS raised_by_name "
-                    "FROM proposal p "
-                    "JOIN itinerary i ON i.itinerary_id = p.itinerary_id "
-                    "JOIN app_user u ON u.user_id = p.raised_by "
-                    "WHERE p.trip_id = %s ORDER BY p.proposal_id DESC",
-                    (trip_id,),
+                    "SELECT v.user_id, u.full_name, v.choice, v.cast_at "
+                    "FROM vote v JOIN app_user u ON u.user_id = v.user_id "
+                    "WHERE v.proposal_id = %s ORDER BY v.cast_at ASC",
+                    (prop["proposal_id"],),
                 )
-                proposals = cur.fetchall()
-                for prop in proposals:
-                    cur.execute(
-                        "SELECT v.user_id, u.full_name, v.choice, v.cast_at "
-                        "FROM vote v JOIN app_user u ON u.user_id = v.user_id "
-                        "WHERE v.proposal_id = %s ORDER BY v.cast_at ASC",
-                        (prop["proposal_id"],),
-                    )
-                    votes = cur.fetchall()
-                    approve_count = sum(1 for v in votes if v["choice"] == "APPROVE")
-                    prop["votes"] = votes
-                    prop["approve_count"] = approve_count
-                    prop["required_votes"] = required_votes
-                    prop["member_count"] = tinfo["member_count"]
-                    prop["quorum_pct"] = tinfo["quorum_pct"]
-                    prop["quorum_met"] = approve_count >= required_votes
-                return proposals
-    except Exception:
-        # Fallback in-memory proposals
-        from app.repositories.trip_repo import _LIVE_MEMBERS_STORE
-        m_count = len(_LIVE_MEMBERS_STORE)
-        req_votes = math.ceil((m_count * 60) / 100.0)
-        for p in _LIVE_PROPOSALS:
-            p["member_count"] = m_count
-            p["required_votes"] = req_votes
-            p["quorum_met"] = p["approve_count"] >= req_votes
-        return [p for p in _LIVE_PROPOSALS if p["trip_id"] == trip_id]
+                votes = cur.fetchall()
+                approve_count = sum(1 for v in votes if v["choice"] == "APPROVE")
+                prop["votes"] = votes
+                prop["approve_count"] = approve_count
+                prop["required_votes"] = required_votes
+                prop["member_count"] = tinfo["member_count"]
+                prop["quorum_pct"] = tinfo["quorum_pct"]
+                prop["quorum_met"] = approve_count >= required_votes
+            return proposals
 
 
 def create_proposal(trip_id: int, itinerary_id: int, raised_by: int) -> dict[str, Any]:

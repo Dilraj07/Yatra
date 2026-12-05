@@ -75,28 +75,25 @@ _LIVE_ITINERARIES: list[dict[str, Any]] = [
 
 
 def list_trip_itineraries(trip_id: int) -> list[dict[str, Any]]:
-    try:
-        with get_pg_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT * FROM itinerary WHERE trip_id = %s ORDER BY version DESC", (trip_id,))
-                itins = cur.fetchall()
-                for it in itins:
-                    cur.execute(
-                        "SELECT il.leg_id, il.itinerary_id, il.poi_id, il.slot_id, il.seq, il.kind, il.title, "
-                        "lower(il.span) AS span_start, upper(il.span) AS span_end, il.est_cost_inr, il.supplier_meta, "
-                        "COALESCE(json_agg(json_build_object('user_id', u.user_id, 'full_name', u.full_name)) "
-                        "FILTER (WHERE u.user_id IS NOT NULL), '[]') AS participants "
-                        "FROM itinerary_leg il "
-                        "LEFT JOIN leg_participant lp ON lp.leg_id = il.leg_id "
-                        "LEFT JOIN app_user u ON u.user_id = lp.user_id "
-                        "WHERE il.itinerary_id = %s "
-                        "GROUP BY il.leg_id ORDER BY il.seq ASC",
-                        (it["itinerary_id"],),
-                    )
-                    it["legs"] = cur.fetchall()
-                return itins
-    except Exception:
-        return [it for it in _LIVE_ITINERARIES if it["trip_id"] == trip_id] or list(_LIVE_ITINERARIES)
+    with get_pg_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM itinerary WHERE trip_id = %s ORDER BY version DESC", (trip_id,))
+            itins = cur.fetchall()
+            for it in itins:
+                cur.execute(
+                    "SELECT il.leg_id, il.itinerary_id, il.poi_id, il.slot_id, il.seq, il.kind, il.title, "
+                    "lower(il.span) AS span_start, upper(il.span) AS span_end, il.est_cost_inr, il.supplier_meta, "
+                    "COALESCE(json_agg(json_build_object('user_id', u.user_id, 'full_name', u.full_name)) "
+                    "FILTER (WHERE u.user_id IS NOT NULL), '[]') AS participants "
+                    "FROM itinerary_leg il "
+                    "LEFT JOIN leg_participant lp ON lp.leg_id = il.leg_id "
+                    "LEFT JOIN app_user u ON u.user_id = lp.user_id "
+                    "WHERE il.itinerary_id = %s "
+                    "GROUP BY il.leg_id ORDER BY il.seq ASC",
+                    (it["itinerary_id"],),
+                )
+                it["legs"] = cur.fetchall()
+            return itins
 
 
 def get_itinerary(itinerary_id: int) -> dict[str, Any] | None:
@@ -338,7 +335,7 @@ def get_trip_plan_snapshot(trip_id: int) -> dict[str, Any]:
     active_itin = next((i for i in itins if i.get("status") in ("CONFIRMED", "APPROVED")), None) or (itins[0] if itins else None)
     legs = active_itin.get("legs", []) if active_itin else []
 
-    all_holds = inventory_repo.list_holds(limit=100)
+    all_holds = inventory_repo.list_trip_holds(trip_id)
     leg_ids = {int(l["leg_id"]) for l in legs if l.get("leg_id")}
     trip_hold_ids: set[int] = set()
     try:

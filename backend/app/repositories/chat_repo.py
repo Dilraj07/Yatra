@@ -10,6 +10,16 @@ def _json_dumps(value: Any) -> str:
     return json.dumps(value, default=str)
 
 
+def attachment_descriptor(attachment: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "attachment_id": attachment["attachment_id"],
+        "file_name": attachment["file_name"],
+        "content_type": attachment["content_type"],
+        "size_bytes": attachment["size_bytes"],
+        "url": f"/api/chat/attachments/{attachment['attachment_id']}",
+    }
+
+
 def update_user_last_seen(user_id: int) -> None:
     with get_pg_conn() as conn:
         with conn.cursor() as cur:
@@ -462,22 +472,23 @@ def create_invitation(
     invited_by: int,
     *,
     invited_user_id: Optional[int] = None,
+    invited_email: str | None = None,
     role: str = "MEMBER",
     max_uses: int = 1,
     expires_hours: int = 72,
 ) -> dict[str, Any]:
-    code = f"YATRA-{secrets.token_hex(4).upper()}"
+    code = f"YATRA-{secrets.token_hex(16 if invited_email else 4).upper()}"
     expires_at = datetime.now(timezone.utc) + timedelta(hours=expires_hours)
     with get_pg_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
                 INSERT INTO chat_invitation
-                    (conversation_id, invited_by, invited_user_id, invite_code, role, status, max_uses, expires_at)
-                VALUES (%s, %s, %s, %s, %s, 'PENDING', %s, %s)
+                    (conversation_id, invited_by, invited_user_id, invited_email, invite_code, role, status, max_uses, expires_at)
+                VALUES (%s, %s, %s, %s, %s, %s, 'PENDING', %s, %s)
                 RETURNING *
                 """,
-                (conversation_id, invited_by, invited_user_id, code, role, max_uses, expires_at),
+                (conversation_id, invited_by, invited_user_id, invited_email, code, role, max_uses, expires_at),
             )
             inv = cur.fetchone()
             cur.execute(
@@ -539,7 +550,7 @@ def get_invitation_by_code(invite_code: str) -> dict[str, Any] | None:
             return cur.fetchone()
 
 
-def respond_invitation(invitation_id: int, user_id: int, action: str) -> dict[str, Any]:
+def respond_invitation(invitation_id: int, user_id: int, action: str, *, invite_code: str | None = None) -> dict[str, Any]:
     new_status = "ACCEPTED" if action == "ACCEPT" else "REJECTED"
     with get_pg_conn() as conn:
         with conn.cursor() as cur:
@@ -555,6 +566,18 @@ def respond_invitation(invitation_id: int, user_id: int, action: str) -> dict[st
                 raise ValueError("Invitation has expired")
             if inv["invited_user_id"] is not None and int(inv["invited_user_id"]) != int(user_id):
                 raise PermissionError("This invitation is addressed to another user.")
+            if inv["invited_user_id"] is None and invite_code != inv["invite_code"]:
+                raise PermissionError("Use the invite code to join this group.")
+            if inv["invited_email"]:
+                cur.execute("SELECT lower(email) AS email FROM app_user WHERE user_id = %s", (user_id,))
+                account = cur.fetchone()
+                if not account or account["email"] != inv["invited_email"]:
+                    raise PermissionError("Sign in with the email address this invitation was sent to.")
+
+            if action == "ACCEPT":
+                cur.execute("SELECT 1 FROM chat_member WHERE conversation_id = %s AND user_id = %s", (inv["conversation_id"], user_id))
+                if cur.fetchone():
+                    return {**inv, "status": "ACCEPTED"}
 
             cur.execute(
                 """
@@ -588,10 +611,7 @@ def respond_invitation(invitation_id: int, user_id: int, action: str) -> dict[st
                     """
                     INSERT INTO chat_member (conversation_id, user_id, role, can_send, can_manage_members, can_configure_agent)
                     VALUES (%s, %s, %s, TRUE, %s, %s)
-                    ON CONFLICT (conversation_id, user_id) DO UPDATE
-                        SET role = EXCLUDED.role,
-                            can_manage_members = EXCLUDED.can_manage_members,
-                            can_configure_agent = EXCLUDED.can_configure_agent
+                    ON CONFLICT (conversation_id, user_id) DO NOTHING
                     """,
                     (inv["conversation_id"], user_id, role, can_manage, can_agent),
                 )
@@ -782,12 +802,14 @@ def list_messages(
                 f"""
                 SELECT m.* FROM chat_message m
                 WHERE {' AND '.join(conds)}
-                ORDER BY m.message_id ASC
+                ORDER BY m.message_id {'ASC' if after_id is not None else 'DESC'}
                 LIMIT %s
                 """,
                 tuple(params),
             )
             rows = cur.fetchall()
+            if after_id is None:
+                rows.reverse()
             return _enrich_messages(cur, rows, viewer_user_id)
 
 
@@ -848,6 +870,34 @@ def create_message(
                 if parent:
                     thread_root_id = parent["thread_root_id"] or parent["message_id"]
 
+            saved_attachments = []
+            for attachment in attachments or []:
+                attachment_id = attachment.get("attachment_id")
+                if type(attachment_id) is not int or attachment_id <= 0:
+                    raise ValueError("Select an uploaded attachment before sending.")
+                if forwarded_from_message_id:
+                    cur.execute(
+                        """
+                        INSERT INTO chat_attachment (conversation_id, uploaded_by, file_name, content_type, size_bytes, storage_path)
+                        SELECT %s, %s, file_name, content_type, size_bytes, storage_path
+                        FROM chat_attachment
+                        WHERE attachment_id = %s AND conversation_id = (
+                            SELECT conversation_id FROM chat_message WHERE message_id = %s
+                        )
+                        RETURNING *
+                        """,
+                        (conversation_id, sender_id, attachment_id, forwarded_from_message_id),
+                    )
+                else:
+                    cur.execute(
+                        "SELECT * FROM chat_attachment WHERE attachment_id = %s AND conversation_id = %s AND uploaded_by = %s",
+                        (attachment_id, conversation_id, sender_id),
+                    )
+                stored = cur.fetchone()
+                if not stored:
+                    raise ValueError("Attachment is unavailable in this conversation.")
+                saved_attachments.append(attachment_descriptor(stored))
+
             cur.execute(
                 """
                 INSERT INTO chat_message (
@@ -869,7 +919,7 @@ def create_message(
                     thread_root_id,
                     forwarded_from_message_id,
                     _json_dumps(mentions or []),
-                    _json_dumps(attachments or []),
+                    _json_dumps(saved_attachments),
                     _json_dumps(agent_metadata or {}),
                 ),
             )

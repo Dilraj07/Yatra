@@ -29,7 +29,7 @@ async function computeHmacSha256(secret, message) {
 
 async function paymentApiRequest(path, body) {
   const token = localStorage.getItem('yatra_token');
-  if (!token || token === 'demo_token') return null;
+  if (!token || token === 'demo_token') throw new Error('Sign in to start checkout.');
   const res = await fetch(path, {
     method: 'POST',
     headers: {
@@ -69,6 +69,7 @@ export async function openRazorpayCheckout({
   initialMethod = 'select', // 'select' | 'gpay' | 'hdfc' | 'card'
   tripId = null,
   itineraryId = null,
+  conversationId = null,
   purpose = 'ITINERARY_BOOKING',
   payeeUserId = null,
   executeBooking = true,
@@ -82,6 +83,7 @@ export async function openRazorpayCheckout({
       backendOrder = await paymentApiRequest('/api/payments/orders', {
         trip_id: Number(tripId),
         itinerary_id: itineraryId ? Number(itineraryId) : null,
+        conversation_id: conversationId ? Number(conversationId) : null,
         amount_inr: amountInr ? Number(amountInr) : null,
         purpose,
         description: description || title || '',
@@ -93,6 +95,52 @@ export async function openRazorpayCheckout({
       }
       return;
     }
+  }
+
+  if (backendOrder && !backendOrder.sandbox_mode) {
+    if (!window.Razorpay) {
+      onFailure?.({ description: 'Razorpay Checkout could not load. Check your connection and try again.' });
+      return;
+    }
+    try {
+      const checkout = new window.Razorpay({
+        key: backendOrder.key_id,
+        order_id: backendOrder.order_id,
+        amount: backendOrder.amount_paise,
+        currency: backendOrder.currency,
+        name: backendOrder.gateway_mode === 'test' ? 'Yatra · Razorpay Test Mode' : 'Yatra',
+        description: description || title,
+        prefill: backendOrder.gateway_mode === 'test' ? {} : { name: customerName, email: customerEmail },
+        modal: { ondismiss: onDismiss },
+        handler: async (receipt) => {
+          let result;
+          try {
+            result = await paymentApiRequest('/api/payments/verify', {
+              ...receipt,
+              execute_booking: executeBooking,
+            });
+          } catch (err) {
+            onFailure?.({ description: err.message });
+            return;
+          }
+          onSuccess?.({
+            payment_id: receipt.razorpay_payment_id,
+            order_id: backendOrder.order_id,
+            amount_inr: backendOrder.amount_inr,
+            verified_by_backend: true,
+            backend_result: result,
+            gateway_mode: backendOrder.gateway_mode,
+          });
+        },
+      });
+      checkout.on('payment.failed', (response) => {
+        onFailure?.({ description: response.error?.description || 'Razorpay declined this payment attempt.' });
+      });
+      checkout.open();
+    } catch (err) {
+      onFailure?.({ description: err.message || 'Could not open Razorpay Checkout.' });
+    }
+    return;
   }
 
   // Launch the primary Yatra Payment Gateway with direct GPay, HDFC Bank, PhonePe, and Card portals

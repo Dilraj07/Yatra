@@ -1,4 +1,5 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.repositories import user_repo
 from app.schemas.auth import ClerkSyncRequest, LoginRequest, RegisterRequest
@@ -18,8 +19,8 @@ def login(payload: LoginRequest):
 
 
 @router.post("/clerk-sync")
-def clerk_sync(payload: ClerkSyncRequest):
-    return auth_service.sync_clerk_user(payload)
+def clerk_sync(payload: ClerkSyncRequest, credentials: HTTPAuthorizationCredentials = Depends(HTTPBearer())):
+    return auth_service.sync_clerk_user(payload, credentials.credentials)
 
 
 @router.get("/users")

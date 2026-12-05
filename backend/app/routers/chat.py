@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import smtplib
 import uuid
 from pathlib import Path
 from typing import Any, Optional
@@ -18,10 +19,11 @@ from fastapi import (
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from app.core.config import settings
 from app.core.db import get_pg_conn
 from app.core.exceptions import ConflictError, DomainError, NotFoundError
 from app.core.security import decode_access_token, get_current_user
-from app.repositories import chat_plan_repo, chat_repo, chat_task_repo, itinerary_repo
+from app.repositories import chat_plan_repo, chat_repo, chat_task_repo, itinerary_repo, user_repo
 from app.schemas.chat import (
     AgentConfigUpdate,
     ChatAnalyzeRequest,
@@ -43,7 +45,7 @@ from app.schemas.chat import (
     TaskCreate,
     TaskUpdate,
 )
-from app.services import chat_agent_service, chat_permission_service, chat_plan_agent
+from app.services import chat_agent_service, chat_invite_email, chat_permission_service, chat_plan_agent
 from app.services.realtime_manager import realtime_manager
 
 logger = logging.getLogger("yatra.chat_router")
@@ -179,7 +181,10 @@ def _send_and_process_message(
     attachments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     conv_id = int(conversation["conversation_id"])
-    clean_mentions = [int(x) for x in (mentions or []) if x]
+    body = body.strip()
+    if not body:
+        raise HTTPException(status_code=400, detail="Enter a message or attach a file.")
+    clean_mentions = list(dict.fromkeys(x for x in (mentions or []) if x))
 
     if forwarded_from_message_id:
         src = chat_repo.get_message(forwarded_from_message_id, sender_user_id)
@@ -187,6 +192,12 @@ def _send_and_process_message(
             raise NotFoundError("Source message to forward was not found.")
         src_member = chat_repo.get_member(int(src["conversation_id"]), sender_user_id)
         chat_permission_service.require_membership(src_member)
+        if src["is_deleted"]:
+            raise HTTPException(status_code=400, detail="Deleted messages cannot be forwarded.")
+        body = src["body"]
+        message_type = "ATTACHMENT" if src["message_type"] == "ATTACHMENT" else "TEXT"
+        attachments = src.get("attachments_json") or []
+        clean_mentions = []
 
     if reply_to_message_id:
         parent = chat_repo.get_message(reply_to_message_id, sender_user_id)
@@ -196,19 +207,22 @@ def _send_and_process_message(
                 detail="Replied-to message must belong to the same conversation.",
             )
 
-    msg = chat_repo.create_message(
-        conversation_id=conv_id,
-        sender_id=sender_user_id,
-        sender_name=sender_name,
-        sender_type="USER",
-        message_type=message_type,
-        body=body.strip(),
-        reply_to_message_id=reply_to_message_id,
-        forwarded_from_message_id=forwarded_from_message_id,
-        mentions=clean_mentions,
-        attachments=attachments or [],
-        viewer_user_id=sender_user_id,
-    )
+    try:
+        msg = chat_repo.create_message(
+            conversation_id=conv_id,
+            sender_id=sender_user_id,
+            sender_name=sender_name,
+            sender_type="USER",
+            message_type=message_type,
+            body=body,
+            reply_to_message_id=reply_to_message_id,
+            forwarded_from_message_id=forwarded_from_message_id,
+            mentions=clean_mentions,
+            attachments=attachments or [],
+            viewer_user_id=sender_user_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     member_ids = chat_repo.get_member_user_ids(conv_id)
     realtime_manager.broadcast_to_users_sync(member_ids, "message_new", {"conversation_id": conv_id, "message": msg})
@@ -225,12 +239,19 @@ def _send_and_process_message(
             )
             realtime_manager.broadcast_to_users_sync([mentioned_uid], "notification_new", {"notification": notif})
 
-    agent_res = chat_agent_service.process_incoming_message(
-        conversation=conversation,
-        message=msg,
-        sender_user_id=sender_user_id,
-        sender_name=sender_name,
-    )
+    if forwarded_from_message_id:
+        return {"message": msg}
+
+    try:
+        agent_res = chat_agent_service.process_incoming_message(
+            conversation=conversation,
+            message=msg,
+            sender_user_id=sender_user_id,
+            sender_name=sender_name,
+        )
+    except Exception:
+        logger.exception("Copilot processing failed for message %s", msg["message_id"])
+        return {"message": msg, "agent_error": "Message sent. Copilot could not process it."}
     if agent_res.get("proposed_task"):
         pt = agent_res["proposed_task"]
         realtime_manager.broadcast_to_users_sync(
@@ -265,6 +286,11 @@ def _send_and_process_message(
 # ---------------------------------------------------------------------------
 # Conversations & Group Creation / Settings
 # ---------------------------------------------------------------------------
+
+
+@router.get("/users")
+def list_chat_users(_current_user: dict[str, Any] = Depends(get_current_user)):
+    return user_repo.list_chat_users()
 
 
 @router.get("/conversations")
@@ -412,6 +438,7 @@ def add_conversation_member(
     actor = chat_repo.get_member(conversation_id, uid)
     chat_permission_service.require_can_manage_members(actor)
 
+
     added = chat_repo.add_member(conversation_id, payload.user_id, payload.role, uid)
     members = chat_repo.list_members(conversation_id)
     _broadcast_members(conversation_id, "membership_updated", {"conversation_id": conversation_id, "members": members})
@@ -532,14 +559,29 @@ def create_group_invitation(
     actor = chat_repo.get_member(conversation_id, uid)
     chat_permission_service.require_can_manage_members(actor)
 
+    email = str(payload.invited_email).lower() if payload.invited_email else None
+    if email:
+        if payload.invited_user_id or payload.max_uses != 1 or payload.role != "MEMBER":
+            raise HTTPException(status_code=400, detail="Email invitations are single-use member invitations.")
+        if not settings.smtp_host or not settings.smtp_from:
+            raise HTTPException(status_code=503, detail="Email invitations require an SMTP server. You can still share an invite code.")
+
     inv = chat_repo.create_invitation(
         conversation_id,
         uid,
         invited_user_id=payload.invited_user_id,
+        invited_email=email,
         role=payload.role,
         max_uses=payload.max_uses,
         expires_hours=payload.expires_hours,
     )
+    if email:
+        try:
+            chat_invite_email.send_group_invitation(email, conv["title"], _uname(current_user, actor), inv["invite_code"])
+        except (OSError, smtplib.SMTPException, ValueError):
+            logger.warning("Email delivery failed for chat invitation %s", inv["invitation_id"], exc_info=True)
+            chat_repo.revoke_invitation(inv["invitation_id"], uid)
+            raise HTTPException(status_code=502, detail="The email server could not send the invitation.")
     if payload.invited_user_id and int(payload.invited_user_id) != uid:
         notif = chat_task_repo.create_notification(
             user_id=int(payload.invited_user_id),
@@ -592,6 +634,8 @@ def respond_to_invitation(
 
     try:
         res = chat_repo.respond_invitation(invitation_id, uid, payload.action)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -615,7 +659,9 @@ def join_by_invite_code(invite_code: str, current_user: dict[str, Any] = Depends
         )
 
     try:
-        res = chat_repo.respond_invitation(int(inv["invitation_id"]), uid, "ACCEPT")
+        res = chat_repo.respond_invitation(int(inv["invitation_id"]), uid, "ACCEPT", invite_code=invite_code.strip())
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -657,11 +703,15 @@ def list_conversation_messages(
         thread_root_id=thread_root_id,
         only_pinned=only_pinned,
         only_bookmarked=only_bookmarked,
-        limit=limit,
+        limit=limit + 1,
     )
+    has_more = len(msgs) > limit
+    if has_more:
+        msgs = msgs[:limit] if after_id is not None else msgs[-limit:]
     return {
         "conversation": conv,
         "messages": msgs,
+        "has_more": has_more,
         "members": chat_repo.list_members(conversation_id),
     }
 
@@ -826,7 +876,7 @@ async def upload_attachment(
     member = chat_repo.get_member(conversation_id, uid)
     chat_permission_service.require_can_send(member)
 
-    raw = await file.read()
+    raw = await file.read(MAX_ATTACHMENT_BYTES + 1)
     if len(raw) > MAX_ATTACHMENT_BYTES:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
@@ -847,23 +897,15 @@ async def upload_attachment(
         size_bytes=len(raw),
         storage_path=str(disk_path),
     )
-    descriptor = {
-        "attachment_id": att["attachment_id"],
-        "file_name": att["file_name"],
-        "content_type": att["content_type"],
-        "size_bytes": att["size_bytes"],
-        "url": f"/api/chat/attachments/{att['attachment_id']}",
-    }
-    return {"attachment": descriptor}
+    return {"attachment": chat_repo.attachment_descriptor(att)}
 
 
 @router.get("/attachments/{attachment_id}")
 def download_attachment(
     attachment_id: int,
-    token: Optional[str] = Query(default=None),
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(optional_bearer),
 ):
-    raw_token = credentials.credentials if credentials else token
+    raw_token = credentials.credentials if credentials else None
     user = decode_access_token(raw_token or "")
     uid = _uid(user)
 
@@ -876,7 +918,10 @@ def download_attachment(
     path = Path(att["storage_path"])
     if not path.is_file():
         raise NotFoundError("Attachment file is no longer available on disk.")
-    return FileResponse(path, media_type=att["content_type"], filename=att["file_name"])
+    return FileResponse(path, media_type=att["content_type"], filename=att["file_name"], headers={
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -1217,7 +1262,7 @@ def post_trip_chat_compat(
     return _send_and_process_message(
         conversation=conv,
         sender_user_id=uid,
-        sender_name=payload.sender_name or _uname(current_user, member),
+        sender_name=_uname(current_user, member),
         body=payload.text,
         reply_to_message_id=payload.reply_to_message_id,
         mentions=payload.mentions,

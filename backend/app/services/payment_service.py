@@ -31,9 +31,31 @@ def compute_razorpay_signature(order_id: str, payment_id: str, secret: bytes | N
     return hmac.new(key, payload, hashlib.sha256).hexdigest()
 
 
-def verify_razorpay_signature(order_id: str, payment_id: str, signature: str) -> bool:
-    expected = compute_razorpay_signature(order_id, payment_id)
+def verify_razorpay_signature(order_id: str, payment_id: str, signature: str, *, sandbox: bool = False) -> bool:
+    expected = compute_razorpay_signature(order_id, payment_id, SANDBOX_HMAC_KEY.encode() if sandbox else None)
     return hmac.compare_digest(expected, (signature or "").strip())
+
+
+def _confirm_gateway_capture(payment: dict[str, Any], payment_id: str) -> str:
+    amount_paise = int(Decimal(str(payment["amount_inr"])) * 100)
+    currency = payment["currency"]
+    path = f"https://api.razorpay.com/v1/payments/{payment_id}"
+    auth = (settings.razorpay_key_id, settings.razorpay_key_secret)
+    try:
+        with httpx.Client(timeout=8.0, auth=auth) as client:
+            detail = client.get(path).raise_for_status().json()
+            if (detail.get("order_id"), detail.get("amount"), detail.get("currency")) != (
+                payment["razorpay_order_id"], amount_paise, currency
+            ):
+                raise ConflictError("Razorpay returned a payment that does not match this order.")
+            if detail.get("status") == "authorized":
+                response = client.post(f"{path}/capture", json={"amount": amount_paise, "currency": currency})
+                detail = (response if response.is_success else client.get(path)).raise_for_status().json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise DomainError("Razorpay capture could not be confirmed. Check the payment before retrying checkout.", status_code=502) from exc
+    if detail.get("status") != "captured":
+        raise ConflictError("Razorpay has not captured this payment yet.")
+    return str(detail.get("method") or "RAZORPAY")
 
 
 def verify_razorpay_webhook_signature(raw_body: bytes, signature: str) -> bool:
@@ -46,6 +68,8 @@ def verify_razorpay_webhook_signature(raw_body: bytes, signature: str) -> bool:
 
 
 def _require_trip_member(trip_id: int, user_id: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    if not trip_repo.is_trip_member(trip_id, user_id):
+        raise DomainError("Only trip members can initiate or verify payments for this trip.")
     detail = trip_repo.get_trip_detail(trip_id)
     if not detail or not detail.get("trip"):
         raise NotFoundError(f"Trip {trip_id} not found")
@@ -65,7 +89,10 @@ def _broadcast_trip_chat_payment(
     saga_res: dict[str, Any] | None = None,
 ) -> None:
     try:
-        conv = chat_repo.get_trip_conversation(trip_id)
+        conversation_id = (payment.get("metadata_json") or {}).get("conversation_id")
+        conv = chat_repo.get_conversation(conversation_id) if conversation_id else None
+        if not conv or conv.get("trip_id") != trip_id:
+            conv = chat_repo.get_trip_conversation(trip_id)
         if not conv:
             return
         conv_id = int(conv["conversation_id"])
@@ -103,6 +130,10 @@ def _broadcast_trip_chat_payment(
 def create_checkout_order(actor_user_id: int, payload: PaymentOrderCreate) -> dict[str, Any]:
     trip, members = _require_trip_member(payload.trip_id, actor_user_id)
     member_count = max(1, len(members))
+    if payload.conversation_id:
+        conversation = chat_repo.get_conversation(payload.conversation_id)
+        if not conversation or conversation.get("trip_id") != payload.trip_id or not chat_repo.get_member(payload.conversation_id, actor_user_id):
+            raise DomainError("Checkout must start in a conversation you belong to for this trip.")
 
     itin = None
     amount_inr = payload.amount_inr
@@ -110,10 +141,12 @@ def create_checkout_order(actor_user_id: int, payload: PaymentOrderCreate) -> di
         itin = itinerary_repo.get_itinerary(payload.itinerary_id)
         if not itin or int(itin["trip_id"]) != int(payload.trip_id):
             raise NotFoundError(f"Itinerary {payload.itinerary_id} not found for trip {payload.trip_id}")
-        if payload.purpose == "ITINERARY_BOOKING" and itin["status"] not in ("APPROVED", "CONFIRMED"):
+        if payload.purpose == "ITINERARY_BOOKING" and itin["status"] != "APPROVED":
             raise ConflictError(
                 f"Itinerary #{payload.itinerary_id} is '{itin['status']}'. All group members must approve the plan before booking payment."
             )
+        if payload.purpose == "ITINERARY_BOOKING":
+            saga_engine.check_booking_capacity(itin.get("legs") or [], member_count)
         if amount_inr is None:
             legs = itin.get("legs") or []
             total = sum(float(l.get("est_cost_inr") or 0) for l in legs)
@@ -136,7 +169,9 @@ def create_checkout_order(actor_user_id: int, payload: PaymentOrderCreate) -> di
 
     order_id = f"order_{uuid.uuid4().hex[:14]}"
     sandbox_mode = True
-    if settings.razorpay_key_id and settings.razorpay_key_secret:
+    if settings.razorpay_key_id or settings.razorpay_key_secret:
+        if not (settings.razorpay_key_id and settings.razorpay_key_secret):
+            raise DomainError("Both Razorpay API credentials are required for hosted checkout.", status_code=503)
         try:
             with httpx.Client(timeout=8.0) as client:
                 r = client.post(
@@ -148,11 +183,10 @@ def create_checkout_order(actor_user_id: int, payload: PaymentOrderCreate) -> di
                         "receipt": f"trip_{payload.trip_id}_{uuid.uuid4().hex[:8]}",
                     },
                 )
-                if r.status_code in (200, 201):
-                    order_id = r.json()["id"]
-                    sandbox_mode = False
-        except Exception as exc:
-            logger.warning("Razorpay live order fallback to sandbox: %s", exc)
+                order_id = r.raise_for_status().json()["id"]
+                sandbox_mode = False
+        except (httpx.HTTPError, KeyError, ValueError) as exc:
+            raise DomainError("Razorpay could not create the checkout order. Verify the API credentials and try again.", status_code=502) from exc
 
     if sandbox_mode and not settings.allow_sandbox_fallback:
         raise DomainError("Razorpay live credentials are required when sandbox fallback is disabled.")
@@ -160,7 +194,9 @@ def create_checkout_order(actor_user_id: int, payload: PaymentOrderCreate) -> di
     meta = {
         "description": payload.description or trip.get("title", "Yatra Trip Payment"),
         "payee_user_id": payload.payee_user_id,
+        "conversation_id": payload.conversation_id,
         "sandbox_mode": sandbox_mode,
+        "gateway_mode": "local" if sandbox_mode else "test" if settings.razorpay_key_id.startswith("rzp_test_") else "live",
     }
     payment = payment_repo.create_payment_order(
         trip_id=payload.trip_id,
@@ -180,6 +216,7 @@ def create_checkout_order(actor_user_id: int, payload: PaymentOrderCreate) -> di
         "currency": "INR",
         "key_id": settings.razorpay_key_id or "rzp_test_yatra_sandbox",
         "sandbox_mode": sandbox_mode,
+        "gateway_mode": meta["gateway_mode"],
         "sandbox_hmac_key": SANDBOX_HMAC_KEY if sandbox_mode else None,
     }
 
@@ -204,18 +241,22 @@ def _finalize_captured_payment(
         captured = payment_repo.get_payment(int(captured["payment_id"])) or captured
         if saga_res.get("rolled_back"):
             if captured.get("status") == "CAPTURED":
-                rf_res = refund_payment(
-                    int(captured["payment_id"]),
-                    actor_user_id,
-                    f"Booking rollback: {saga_res.get('failure_reason') or 'Supplier failure'}",
-                )
-                captured = rf_res.get("payment") or captured
+                try:
+                    rf_res = refund_payment(
+                        int(captured["payment_id"]),
+                        actor_user_id,
+                        f"Booking rollback: {saga_res.get('failure_reason') or 'Supplier failure'}",
+                    )
+                    captured = rf_res["payment"]
+                except DomainError as exc:
+                    saga_res["refund_error"] = exc.message
+            refunded = captured.get("status") == "REFUNDED"
             _broadcast_trip_chat_payment(
                 trip_id=trip_id,
                 actor_user_id=actor_user_id,
-                title="Booking Rolled Back & Refunded",
+                title="Booking Rolled Back & Refunded" if refunded else "Booking Rolled Back · Refund Unconfirmed",
                 lines=[
-                    f"Amount: INR {float(captured['amount_inr']):,.2f} refunded",
+                    f"Amount: INR {float(captured['amount_inr']):,.2f}" + (" refunded" if refunded else " still captured"),
                     f"Reason: {saga_res.get('failure_reason') or 'Supplier failure'}",
                 ],
                 payment=captured,
@@ -229,6 +270,7 @@ def _finalize_captured_payment(
                 lines=[
                     f"Paid: INR {float(captured['amount_inr']):,.2f} via {captured.get('payment_method', 'Razorpay')}",
                     f"Ref: {captured.get('razorpay_payment_id')} | Booking #{saga_res['saga']['saga_id']}",
+                    f"Payment mode: {meta.get('gateway_mode', 'local')} · Flight and hotel reservations simulated",
                 ],
                 payment=captured,
                 saga_res=saga_res,
@@ -281,19 +323,22 @@ def verify_and_capture(actor_user_id: int, payload: PaymentVerifyRequest) -> dic
     if payment["status"] in ("REFUNDED", "FAILED"):
         raise ConflictError(f"Cannot capture payment in '{payment['status']}' state.")
 
+    sandbox = bool((payment.get("metadata_json") or {}).get("sandbox_mode"))
     if not verify_razorpay_signature(
         payload.razorpay_order_id,
         payload.razorpay_payment_id,
         payload.razorpay_signature,
+        sandbox=sandbox,
     ):
         payment_repo.mark_payment_failed(int(payment["payment_id"]), "Invalid HMAC-SHA256 signature")
         raise DomainError("Invalid Razorpay HMAC-SHA256 signature.")
 
+    method = payload.payment_method if sandbox else _confirm_gateway_capture(payment, payload.razorpay_payment_id)
     captured = payment_repo.capture_payment_atomic(
         payment_id=int(payment["payment_id"]),
         razorpay_payment_id=payload.razorpay_payment_id,
         signature=payload.razorpay_signature,
-        payment_method=payload.payment_method,
+        payment_method=method,
     )
     if not captured:
         raise ConflictError("Payment was concurrently captured or modified.")
@@ -367,12 +412,19 @@ def refund_payment(payment_id: int, actor_user_id: int, reason: str = "") -> dic
     if payment["status"] != "CAPTURED":
         raise ConflictError(f"Only CAPTURED payments can be refunded (current: {payment['status']}).")
 
-    rf = refund_payment_razorpay(
-        trip_id=int(payment["trip_id"]),
-        saga_id=int(payment["saga_id"]) if payment.get("saga_id") else 0,
-        payment_id=payment.get("razorpay_payment_id") or payment["razorpay_order_id"],
-        amount_inr=float(payment["amount_inr"]),
-    )
+    require_gateway = (payment.get("metadata_json") or {}).get("sandbox_mode") is False
+    try:
+        rf = refund_payment_razorpay(
+            trip_id=int(payment["trip_id"]),
+            saga_id=int(payment["saga_id"]) if payment.get("saga_id") else 0,
+            payment_id=payment.get("razorpay_payment_id") or payment["razorpay_order_id"],
+            amount_inr=float(payment["amount_inr"]),
+            require_gateway=require_gateway,
+        )
+    except RuntimeError as exc:
+        raise DomainError("Razorpay did not confirm the refund. Check the payment in Razorpay before retrying.", status_code=502) from exc
+    if require_gateway and rf.get("status") != "processed":
+        raise ConflictError("Razorpay has not processed the refund. Check the payment before retrying.")
     updated = payment_repo.mark_payment_refunded(payment_id, rf["refund_id"], reason)
     if not updated:
         raise ConflictError("Payment could not be refunded.")

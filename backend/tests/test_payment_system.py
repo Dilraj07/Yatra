@@ -19,7 +19,7 @@ def _headers(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-def _cleanup(trip_ids: list[int], conv_ids: list[int]) -> None:
+def _cleanup(trip_ids: list[int], conv_ids: list[int], slot_ids: list[int] | None = None) -> None:
     if not trip_ids and not conv_ids:
         return
     try:
@@ -28,19 +28,92 @@ def _cleanup(trip_ids: list[int], conv_ids: list[int]) -> None:
                 if conv_ids:
                     cur.execute("DELETE FROM chat_conversation WHERE conversation_id = ANY(%s)", (conv_ids,))
                 if trip_ids:
+                    cur.execute("DELETE FROM slot_hold WHERE leg_id IN (SELECT leg_id FROM itinerary_leg JOIN itinerary USING (itinerary_id) WHERE trip_id = ANY(%s))", (trip_ids,))
                     cur.execute("DELETE FROM booking_saga WHERE itinerary_id IN (SELECT itinerary_id FROM itinerary WHERE trip_id = ANY(%s))", (trip_ids,))
                     cur.execute("DELETE FROM payment WHERE trip_id = ANY(%s)", (trip_ids,))
                     cur.execute("DELETE FROM ledger_entry WHERE trip_id = ANY(%s)", (trip_ids,))
                     cur.execute("DELETE FROM expense WHERE trip_id = ANY(%s)", (trip_ids,))
                     cur.execute("DELETE FROM trip WHERE trip_id = ANY(%s)", (trip_ids,))
+                if slot_ids:
+                    cur.execute("DELETE FROM capacity_slot WHERE slot_id = ANY(%s)", (slot_ids,))
                 conn.commit()
     except Exception:
         pass
 
 
+def test_trip_tabs_and_ticket_holds_are_scoped_by_membership():
+    trips = []
+    slots = []
+    hold_ids = []
+    try:
+        with TestClient(app) as client:
+            owners = [_login(client, email) for email in ("arya@yatra.local", "dilraj@yatra.local")]
+            headers = [_headers(user["token"]) for user in owners]
+            shared = _login(client, "aarush@yatra.local")
+            shared_headers = _headers(shared["token"])
+
+            for index, auth in enumerate(headers):
+                response = client.post("/api/trips", headers=auth, json={
+                    "title": f"Trip scope test {index}", "start_date": "2027-08-01", "end_date": "2027-08-03",
+                })
+                assert response.status_code == 201, response.text
+                trip_id = response.json()["trip_id"]
+                trips.append(trip_id)
+                assert client.post(f"/api/trips/{trip_id}/members", headers=auth, json={
+                    "user_id": shared["user"]["user_id"], "role": "MEMBER",
+                    "budget_ceiling": 20000, "joining_city": "Bengaluru",
+                }).status_code == 201
+                itinerary = client.post("/api/itineraries", headers=auth, json={
+                    "trip_id": trip_id, "summary": f"Private itinerary {index}",
+                })
+                assert itinerary.status_code == 201, itinerary.text
+                itinerary_id = itinerary.json()["itinerary_id"]
+                start, end = "2027-08-02T10:00:00+05:30", "2027-08-02T11:00:00+05:30"
+                slot = client.post("/api/inventory/slots", headers=auth, json={
+                    "poi_id": 3, "circuit": f"Trip scope test {trip_id}", "window_start": start,
+                    "window_end": end, "capacity_total": 5, "price_inr": 600,
+                })
+                assert slot.status_code == 201, slot.text
+                slot_id = slot.json()["slot_id"]
+                slots.append(slot_id)
+                leg = client.post(f"/api/itineraries/{itinerary_id}/legs", headers=auth, json={
+                    "kind": "ATTRACTION", "title": f"Private attraction {index}", "slot_id": slot_id,
+                    "span_start": start, "span_end": end,
+                })
+                assert leg.status_code == 201, leg.text
+                hold = client.post("/api/inventory/holds", headers=auth, json={
+                    "slot_id": slot_id, "leg_id": leg.json()["leg_id"], "seats": 2,
+                })
+                assert hold.status_code == 201, hold.text
+                hold_ids.append(hold.json()["hold_id"])
+
+            assert client.get("/api/trips").status_code == 401
+            for index, auth in enumerate(headers):
+                result = client.get("/api/trips", headers=auth)
+                own_trip, other_trip = trips[index], trips[1 - index]
+                visible = {trip["trip_id"] for trip in result.json()}
+                assert own_trip in visible and other_trip not in visible
+                for path in (
+                    f"/api/trips/{other_trip}", f"/api/itineraries/trip/{other_trip}",
+                    f"/api/itineraries/trip/{other_trip}/snapshot", f"/api/voting/trip/{other_trip}",
+                    f"/api/expenses/trip/{other_trip}", f"/api/payments/trip/{other_trip}",
+                    f"/api/saga/trip/{other_trip}", f"/api/inventory/trip/{other_trip}/slots",
+                    f"/api/inventory/holds?trip_id={other_trip}",
+                ):
+                    assert client.get(path, headers=auth).status_code == 404, path
+                assert client.post(f"/api/inventory/holds/{hold_ids[1 - index]}/release", headers=auth).status_code == 404
+                own_slots = client.get(f"/api/inventory/trip/{own_trip}/slots", headers=shared_headers).json()
+                own_holds = client.get(f"/api/inventory/holds?trip_id={own_trip}", headers=shared_headers).json()
+                assert [slot["slot_id"] for slot in own_slots] == [slots[index]]
+                assert [hold["hold_id"] for hold in own_holds] == [hold_ids[index]]
+    finally:
+        _cleanup(trips, [], slots)
+
+
 def test_goal3_payment_lifecycle_hmac_saga_and_settlement():
     created_trips: list[int] = []
     created_convs: list[int] = []
+    created_slots: list[int] = []
     try:
         with TestClient(app) as client:
             u1 = _login(client, "dilraj@yatra.local")
@@ -93,8 +166,22 @@ def test_goal3_payment_lifecycle_hmac_saga_and_settlement():
                 json={"body": "@copilot plan a Hampi trip by train"},
             )
             assert draft_msg.status_code == 201
-            snap = client.get(f"/api/itineraries/trip/{trip_id}/snapshot").json()
+            snap = client.get(f"/api/itineraries/trip/{trip_id}/snapshot", headers=h1).json()
             itin_id = snap["active_itinerary"]["itinerary_id"]
+            attraction = next(leg for leg in snap["active_itinerary"]["legs"] if leg["kind"] == "ATTRACTION")
+            slot_start = "2027-07-11T10:00:00+05:30"
+            slot_end = "2027-07-11T11:00:00+05:30"
+            slot = client.post("/api/inventory/slots", headers=h1, json={
+                "poi_id": 3, "circuit": f"Payment test {trip_id}", "window_start": slot_start,
+                "window_end": slot_end, "capacity_total": 2, "price_inr": 600,
+            })
+            assert slot.status_code == 201, slot.text
+            slot_id = slot.json()["slot_id"]
+            created_slots.append(slot_id)
+            updated = client.patch(f"/api/itineraries/legs/{attraction['leg_id']}", headers=h1, json={
+                "poi_id": 3, "slot_id": slot_id, "span_start": slot_start, "span_end": slot_end,
+            })
+            assert updated.status_code == 200, updated.text
             expected_total = float(snap["readiness"]["total_cost_inr"])
             assert expected_total > 0
 
@@ -177,7 +264,7 @@ def test_goal3_payment_lifecycle_hmac_saga_and_settlement():
             assert winner["payment"]["saga_id"] == winner["saga"]["saga"]["saga_id"]
 
             # Itinerary is now CONFIRMED & chat received Payment & Booking Confirmed message
-            snap_after = client.get(f"/api/itineraries/trip/{trip_id}/snapshot").json()
+            snap_after = client.get(f"/api/itineraries/trip/{trip_id}/snapshot", headers=h1).json()
             assert snap_after["active_itinerary"]["status"] == "CONFIRMED"
             msgs = client.get(f"/api/chat/conversations/{conv_id}/messages", headers=h1).json()["messages"]
             assert any("Payment & Booking Confirmed" in m["body"] for m in msgs)
@@ -227,7 +314,7 @@ def test_goal3_payment_lifecycle_hmac_saga_and_settlement():
             assert s_ver.status_code == 200, s_ver.text
             assert s_ver.json()["expense"] is not None
 
-            fin_after = client.get(f"/api/expenses/trip/{trip_id}").json()
+            fin_after = client.get(f"/api/expenses/trip/{trip_id}", headers=h1).json()
             assert fin_after["settlements"] == []
 
             # 5) Summary & Refund lifecycle
@@ -290,4 +377,4 @@ def test_goal3_payment_lifecycle_hmac_saga_and_settlement():
                 == 409
             )
     finally:
-        _cleanup(created_trips, created_convs)
+        _cleanup(created_trips, created_convs, created_slots)

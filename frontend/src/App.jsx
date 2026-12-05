@@ -13,7 +13,7 @@ import {
   Plane,
   CreditCard,
 } from 'lucide-react';
-import { useUser, useClerk, UserButton } from '@clerk/react';
+import { useAuth, useUser, useClerk, UserButton } from '@clerk/react';
 import { apiRequest, clearAuthSession, getStoredUser, clerkSync } from './api/client';
 import AuthModal from './components/AuthModal';
 import ConstraintBanner from './components/ConstraintBanner';
@@ -78,19 +78,22 @@ function AppCore({ hasClerk = true, clerkState }) {
   const [activeTab, setActiveTab] = useState('chat');
   const [isScrolled, setIsScrolled] = useState(false);
 
-  const { isLoaded: clerkLoaded, isSignedIn: clerkSignedIn, user: clerkUser, signOut: clerkSignOut } = clerkState;
+  const { isLoaded: clerkLoaded, isSignedIn: clerkSignedIn, user: clerkUser, signOut: clerkSignOut, getToken: getClerkToken } = clerkState;
 
   const [allUsers, setAllUsers] = useState([]);
-  const [trips, setTrips] = useState([]);
-  const [activeTripId, setActiveTripId] = useState(1);
-  const [tripDetail, setTripDetail] = useState(null);
-  const [itineraries, setItineraries] = useState([]);
-  const [proposals, setProposals] = useState([]);
-  const [finances, setFinances] = useState(null);
-  const [paymentSummary, setPaymentSummary] = useState(null);
-  const [sagas, setSagas] = useState([]);
-  const [slots, setSlots] = useState([]);
-  const [holds, setHolds] = useState([]);
+  const userId = user?.user_id;
+  const [tripDirectory, setTripDirectory] = useState(null);
+  const [activeTripId, setActiveTripId] = useState(null);
+  const [tripData, setTripData] = useState(null);
+  const [tripLoadError, setTripLoadError] = useState('');
+  const tripRequest = useRef(0);
+  const tripSelection = useRef(null);
+  tripSelection.current = { userId, activeTripId };
+  const trips = tripDirectory && tripDirectory.userId === userId ? tripDirectory.trips : [];
+  const selectedTrip = trips.find((trip) => trip.trip_id === activeTripId);
+  const selectedData = selectedTrip && tripData?.userId === userId && tripData.tripId === activeTripId ? tripData : null;
+  const { tripDetail = null, itineraries = [], proposals = [], finances = null,
+    paymentSummary = null, sagas = [], slots = [], holds = [] } = selectedData || {};
   const [notifications, setNotifications] = useState([]);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
   const [chatNavTarget, setChatNavTarget] = useState(null);
@@ -112,7 +115,16 @@ function AppCore({ hasClerk = true, clerkState }) {
 
   // Synchronize authenticated Clerk session with Yatra local & backend profile
   useEffect(() => {
-    if (!hasClerk || !clerkLoaded || !clerkSignedIn || !clerkUser) return;
+    if (!hasClerk || !clerkLoaded) return;
+    if (!clerkSignedIn || !clerkUser) {
+      if (user?.clerk_id) {
+        clearAuthSession();
+        setUser(null);
+        setNotifications([]);
+        setUnreadNotifications(0);
+      }
+      return;
+    }
     const clerkEmail = clerkUser.primaryEmailAddress?.emailAddress || `${clerkUser.id}@clerk.local`;
     const hasChatToken = Boolean(getChatAuthToken());
     const needsSync =
@@ -123,16 +135,17 @@ function AppCore({ hasClerk = true, clerkState }) {
 
     if (!needsSync || clerkSyncInFlightRef.current === clerkUser.id) return;
     clerkSyncInFlightRef.current = clerkUser.id;
-    clerkSync(clerkUser)
+    getClerkToken().then((token) => clerkSync(clerkUser, token))
       .then((synced) => {
         setUser({ ...synced, clerk_id: clerkUser.id });
         setAuthOpen(false);
         notify('success', `Signed in as ${synced.full_name} via Clerk`);
       })
+      .catch((err) => notify('error', err.message))
       .finally(() => {
         clerkSyncInFlightRef.current = null;
       });
-  }, [hasClerk, clerkLoaded, clerkSignedIn, clerkUser, user, notify]);
+  }, [hasClerk, clerkLoaded, clerkSignedIn, clerkUser, getClerkToken, user, notify]);
 
   const handleSignOut = async () => {
     if (clerkSignedIn && clerkSignOut) {
@@ -151,45 +164,50 @@ function AppCore({ hasClerk = true, clerkState }) {
 
 
   const refreshAll = useCallback(async (targetTripId) => {
-    const tid = targetTripId || activeTripId;
+    if (!userId || tripSelection.current.userId !== userId) return;
+    const requestedTripId = tripSelection.current.activeTripId;
+    const request = ++tripRequest.current;
+    setTripLoadError('');
     try {
-      const [usersData, tripsData, slotsData, holdsData] = await Promise.all([
-        apiRequest('/api/auth/users'),
-        apiRequest('/api/trips'),
-        apiRequest('/api/inventory/slots'),
-        apiRequest('/api/inventory/holds'),
-      ]);
-      setAllUsers(usersData);
-      setTrips(tripsData);
-      setSlots(slotsData);
-      setHolds(holdsData);
+      const tripsData = await apiRequest('/api/trips');
+      if (request !== tripRequest.current) return;
+      setTripDirectory({ userId, trips: tripsData });
+      const preferred = requestedTripId || Number(targetTripId);
+      const selected = tripsData.find((trip) => trip.trip_id === preferred) || tripsData[0];
+      const tripId = selected?.trip_id || null;
+      if (tripId !== requestedTripId) setActiveTripId(tripId);
+      if (!tripId) return;
 
-      const resolvedTripId = tid || tripsData[0]?.trip_id;
-      if (resolvedTripId) {
-        setActiveTripId(resolvedTripId);
-        const [detail, itins, props, fin, paySum, sagaList] = await Promise.all([
-          apiRequest(`/api/trips/${resolvedTripId}`),
-          apiRequest(`/api/itineraries/trip/${resolvedTripId}`),
-          apiRequest(`/api/voting/trip/${resolvedTripId}`),
-          apiRequest(`/api/expenses/trip/${resolvedTripId}`),
-          apiRequest(`/api/payments/trip/${resolvedTripId}`).catch(() => null),
-          apiRequest(`/api/saga/trip/${resolvedTripId}`).catch(() => []),
-        ]);
-        setTripDetail(detail);
-        setItineraries(itins);
-        setProposals(props);
-        setFinances(fin);
-        setPaymentSummary(paySum);
-        setSagas(Array.isArray(sagaList) ? sagaList : []);
-      }
+      const [detail, plans, votes, expenses, payments, bookings, ticketSlots, reservations] = await Promise.all([
+        apiRequest(`/api/trips/${tripId}`),
+        apiRequest(`/api/itineraries/trip/${tripId}`),
+        apiRequest(`/api/voting/trip/${tripId}`),
+        apiRequest(`/api/expenses/trip/${tripId}`),
+        apiRequest(`/api/payments/trip/${tripId}`),
+        apiRequest(`/api/saga/trip/${tripId}`),
+        apiRequest(`/api/inventory/trip/${tripId}/slots`),
+        apiRequest(`/api/inventory/holds?trip_id=${tripId}`),
+      ]);
+      if (request !== tripRequest.current) return;
+      setTripData({ userId, tripId, tripDetail: detail, itineraries: plans, proposals: votes,
+        finances: expenses, paymentSummary: payments, sagas: bookings, slots: ticketSlots, holds: reservations });
     } catch (err) {
-      notify('error', `Sync error: ${err.message}`);
+      if (request === tripRequest.current) setTripLoadError(err.message);
     }
-  }, [activeTripId, notify]);
+  }, [userId]);
 
   useEffect(() => {
-    refreshAll(activeTripId);
+    refreshAll();
+    return () => { tripRequest.current += 1; };
   }, [activeTripId, refreshAll]);
+
+  useEffect(() => {
+    setAllUsers([]);
+    if (!userId) return;
+    let current = true;
+    chatApi.listPlatformUsers().then((users) => { if (current) setAllUsers(users); }).catch(() => {});
+    return () => { current = false; };
+  }, [userId]);
 
   const handleNotificationStateChange = useCallback((list, unread) => {
     setNotifications(list || []);
@@ -239,11 +257,12 @@ function AppCore({ hasClerk = true, clerkState }) {
             <select
               aria-label="Active Trip"
               className="text-xs bg-surface-soft hover:bg-hairline border border-hairline rounded-pill px-3.5 py-1.5 font-semibold text-black focus:outline-none focus:ring-1 focus:ring-black max-w-[200px] sm:max-w-[320px] truncate transition-colors"
-              value={activeTripId}
+              value={selectedTrip?.trip_id || ''}
               onChange={(e) => setActiveTripId(Number(e.target.value))}
+              disabled={!trips.length}
             >
               {trips.length === 0 ? (
-                <option value="">No trips yet</option>
+                <option value="">{userId ? 'No trips yet' : 'My trips'}</option>
               ) : (
                 trips.map((t) => (
                   <option key={t.trip_id} value={t.trip_id}>
@@ -382,14 +401,36 @@ function AppCore({ hasClerk = true, clerkState }) {
 
       {/* Main Content Area */}
       <main className={`${activeTab === 'chat' ? 'max-w-[1440px] pb-4' : 'max-w-[1280px] pb-16'} mx-auto w-full px-4 sm:px-6 flex-1 space-y-4`}>
-        <div key={activeTab} className="animate-tab-shift space-y-6">
+        <div key={activeTab === 'chat' ? activeTab : `${activeTab}:${userId || ''}:${activeTripId || ''}`} className="animate-tab-shift space-y-6">
+          {activeTab !== 'chat' && selectedTrip && (
+            <div className="rounded-xl border border-hairline bg-white px-4 py-3 text-sm">
+              <span className="text-black/60">Current trip</span>{' '}
+              <strong>{selectedTrip.title}</strong>
+              {selectedTrip.start_date && <span className="ml-3 text-xs text-black/60">{selectedTrip.start_date} – {selectedTrip.end_date}</span>}
+            </div>
+          )}
+          {activeTab !== 'chat' && !userId && (
+            <div className="editorial-card space-y-3">
+              <p>Sign in to see your trips.</p>
+              <button type="button" className="btn-primary" onClick={() => setAuthOpen(true)}>Sign in</button>
+            </div>
+          )}
+          {userId && activeTab !== 'chat' && tripLoadError && (
+            <div role="alert" className="editorial-card text-sm">Could not load trip data. {tripLoadError}</div>
+          )}
+          {userId && activeTab !== 'chat' && activeTab !== 'trips' && !selectedData && !tripLoadError && (
+            <div className="editorial-card space-y-3">
+              <p>{selectedTrip || !tripDirectory ? 'Loading your trip…' : 'You are not part of a trip yet.'}</p>
+              {tripDirectory && !trips.length && <button type="button" className="btn-primary" onClick={() => setActiveTab('trips')}>Open Trips</button>}
+            </div>
+          )}
           {activeTab === 'chat' && (
             <TripChatHub
+              key={user?.user_id || 'signed-out'}
               activeTripId={activeTripId}
               setActiveTripId={setActiveTripId}
               trips={trips}
               tripDetail={tripDetail}
-              allUsers={allUsers}
               itineraries={itineraries}
               proposals={proposals}
               slots={slots}
@@ -403,7 +444,7 @@ function AppCore({ hasClerk = true, clerkState }) {
               onNotificationStateChange={handleNotificationStateChange}
             />
           )}
-          {activeTab === 'itinerary' && (
+          {selectedData && activeTab === 'itinerary' && (
             <PlannerSection
               activeTripId={activeTripId}
               tripDetail={tripDetail}
@@ -413,23 +454,28 @@ function AppCore({ hasClerk = true, clerkState }) {
               notify={notify}
             />
           )}
-          {activeTab === 'radar' && (
+          {selectedData && activeTab === 'radar' && (
             <LiveRadarSection
               activeTripId={activeTripId}
               tripDetail={tripDetail}
+              itineraries={itineraries}
+              currentUser={user}
               onRefresh={refreshAll}
               notify={notify}
             />
           )}
-          {activeTab === 'tickets' && (
+          {selectedData && activeTab === 'tickets' && (
             <OperatorSection
               slots={slots}
               holds={holds}
+              activeTripId={activeTripId}
+              memberCount={tripDetail?.members?.length || 1}
+              onOpenBookings={() => setActiveTab('payments')}
               onRefresh={refreshAll}
               notify={notify}
             />
           )}
-          {activeTab === 'expenses' && (
+          {selectedData && activeTab === 'expenses' && (
             <ExpensesSection
               activeTripId={activeTripId}
               tripDetail={tripDetail}
@@ -438,7 +484,7 @@ function AppCore({ hasClerk = true, clerkState }) {
               notify={notify}
             />
           )}
-          {activeTab === 'voting' && (
+          {selectedData && activeTab === 'voting' && (
             <VotingSection
               activeTripId={activeTripId}
               tripDetail={tripDetail}
@@ -449,7 +495,7 @@ function AppCore({ hasClerk = true, clerkState }) {
               notify={notify}
             />
           )}
-          {activeTab === 'payments' && (
+          {selectedData && activeTab === 'payments' && (
             <SagaSection
               activeTripId={activeTripId}
               itineraries={itineraries}
@@ -460,7 +506,7 @@ function AppCore({ hasClerk = true, clerkState }) {
               notify={notify}
             />
           )}
-          {activeTab === 'trips' && (
+          {userId && activeTab === 'trips' && (
             <TripsSection
               trips={trips}
               activeTripId={activeTripId}
@@ -503,7 +549,8 @@ function AppCore({ hasClerk = true, clerkState }) {
 function AppWithClerk(props) {
   const { isLoaded, isSignedIn, user } = useUser();
   const { signOut } = useClerk();
-  return <AppCore {...props} clerkState={{ isLoaded, isSignedIn, user, signOut }} />;
+  const { getToken } = useAuth();
+  return <AppCore {...props} clerkState={{ isLoaded, isSignedIn, user, signOut, getToken }} />;
 }
 
 export default function App({ hasClerk = true }) {

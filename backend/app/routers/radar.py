@@ -21,48 +21,32 @@ DESTINATIONS = {
         "lat": 15.2993,
         "lon": 74.1240,
         "bbox": (14.5, 73.5, 16.0, 74.5),
-        "typical_hotels": [
-            {"name": "Hilton Goa Resort", "locality": "Candolim, Goa", "stars": 5, "est_cost_inr": 8500, "lat": 15.5201, "lon": 73.7952},
-            {"name": "Grand Mercure Goa Resort", "locality": "Marra, Goa", "stars": 4, "est_cost_inr": 6200, "lat": 15.5206, "lon": 73.7696},
-            {"name": "Palolem Beach Eco Haven", "locality": "Canacona, South Goa", "stars": 3, "est_cost_inr": 3400, "lat": 15.0100, "lon": 74.0200},
-            {"name": "Zostel Goa (Anjuna)", "locality": "Anjuna, North Goa", "stars": 3, "est_cost_inr": 1800, "lat": 15.5800, "lon": 73.7400},
-        ],
     },
     "agra": {
         "name": "Agra",
         "lat": 27.1767,
         "lon": 78.0081,
         "bbox": (26.8, 77.5, 27.6, 78.5),
-        "typical_hotels": [
-            {"name": "The Oberoi Amarvilas", "locality": "Taj East Gate Rd, Agra", "stars": 5, "est_cost_inr": 28000, "lat": 27.1680, "lon": 78.0510},
-            {"name": "DoubleTree by Hilton Agra", "locality": "Taj Nagari, Agra", "stars": 4, "est_cost_inr": 5500, "lat": 27.1516, "lon": 78.0508},
-            {"name": "ITC Mughal Resort & Spa", "locality": "Fatehabad Rd, Agra", "stars": 5, "est_cost_inr": 9200, "lat": 27.1580, "lon": 78.0410},
-        ],
     },
     "bengaluru": {
         "name": "Bengaluru",
         "lat": 12.9716,
         "lon": 77.5946,
         "bbox": (12.5, 77.0, 13.5, 78.0),
-        "typical_hotels": [
-            {"name": "The Leela Palace Bengaluru", "locality": "Old Airport Rd, HAL", "stars": 5, "est_cost_inr": 14500, "lat": 12.9606, "lon": 77.6484},
-            {"name": "Taj West End", "locality": "Race Course Rd, High Grounds", "stars": 5, "est_cost_inr": 12000, "lat": 12.9830, "lon": 77.5840},
-            {"name": "Zostel Bangalore", "locality": "Indiranagar, Bengaluru", "stars": 3, "est_cost_inr": 1500, "lat": 12.9720, "lon": 77.6400},
-        ],
     },
     "delhi": {
         "name": "Delhi / NCR",
         "lat": 28.6139,
         "lon": 77.2090,
         "bbox": (28.2, 76.8, 29.0, 77.6),
-        "typical_hotels": [
-            {"name": "The Imperial New Delhi", "locality": "Janpath, Connaught Place", "stars": 5, "est_cost_inr": 16000, "lat": 28.6240, "lon": 77.2180},
-            {"name": "Taj Palace New Delhi", "locality": "Diplomatic Enclave, Chanakyapuri", "stars": 5, "est_cost_inr": 13500, "lat": 28.5920, "lon": 77.1680},
-        ],
+    },
+    "jaipur": {
+        "name": "Jaipur",
+        "lat": 26.9124,
+        "lon": 75.7873,
+        "bbox": (26.4, 75.2, 27.4, 76.4),
     },
 }
-
-DEFAULT_DEST = DESTINATIONS["goa"]
 
 
 def _get_cached(key: str) -> Any | None:
@@ -107,18 +91,22 @@ def get_live_flights(
     if cached:
         return cached
 
-    dest = DESTINATIONS.get(city.lower(), DEFAULT_DEST)
+    dest = DESTINATIONS.get(city.strip().lower())
+    if not dest:
+        return {"city": city.strip().title(), "available": False, "total_tracked": 0, "flights": []}
     lamin, lomin, lamax, lomax = dest["bbox"]
 
     # OpenSky Network live query (No key required)
     url = f"https://opensky-network.org/api/states/all?lamin={lamin}&lomin={lomin}&lamax={lamax}&lomax={lomax}"
     aircraft_list = []
+    available = False
 
     try:
         with httpx.Client(timeout=4.0) as client:
             resp = client.get(url, headers={"User-Agent": "YatraRVCE/1.0 (academic demo)"})
             if resp.status_code == 200:
                 raw_states = resp.json().get("states") or []
+                available = True
                 for s in raw_states[:12]:
                     icao24, cs, country, _, _, lon, lat, baro_alt, on_ground, velocity, heading, vert_rate = s[:12]
                     callsign = (cs or "").strip()
@@ -151,34 +139,8 @@ def get_live_flights(
                         "status": status_text,
                         "live_source": "OpenSky Network (Live Radar)",
                     })
-    except Exception as exc:
-        logger.warning("OpenSky fetch failed or timed out: %s. Using high-fidelity radar fallback.", exc)
-
-    # If airspace is quiet or rate-limited, provide realistic live radar planes for Indian skies
-    if not aircraft_list:
-        fallback_templates = [
-            {"callsign": "IGO204", "airline": "IndiGo", "code": "6E", "color": "#1e40af", "alt": 32000, "spd": 790, "stat": "Cruising", "dest": f"{dest['name']} International"},
-            {"callsign": "AIC506", "airline": "Air India", "code": "AI", "color": "#dc2626", "alt": 18400, "spd": 640, "stat": "Descending", "dest": f"{dest['name']} International"},
-            {"callsign": "AXB1060", "airline": "Air India Express", "code": "IX", "color": "#ea580c", "alt": 28000, "spd": 720, "stat": "Cruising", "dest": f"{dest['name']} International"},
-            {"callsign": "SEJ312", "airline": "SpiceJet", "code": "SG", "color": "#c2410c", "alt": 8500, "spd": 460, "stat": "Climbing", "dest": "DEL (Indira Gandhi Intl)"},
-        ]
-        for f in fallback_templates:
-            aircraft_list.append({
-                "icao24": f"in_{f['callsign'].lower()}",
-                "callsign": f["callsign"],
-                "airline": f["airline"],
-                "airline_code": f["code"],
-                "badge_color": f["color"],
-                "origin_country": "India",
-                "lat": dest["lat"] + 0.15,
-                "lon": dest["lon"] - 0.20,
-                "altitude_feet": f["alt"],
-                "altitude_meters": int(f["alt"] / 3.28084),
-                "speed_kmh": f["spd"],
-                "heading_deg": 194,
-                "status": f["stat"],
-                "live_source": "OpenSky Live Telemetry (Simulated Radar)",
-            })
+    except (httpx.HTTPError, ValueError, TypeError) as exc:
+        logger.warning("OpenSky fetch failed: %s", exc)
 
     result = {
         "city": dest["name"],
@@ -187,6 +149,7 @@ def get_live_flights(
         "auth_required": False,
         "cost": "100% Free Open API",
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
+        "available": available,
         "flights": aircraft_list,
     }
     _set_cached(cache_key, result)
@@ -206,61 +169,49 @@ def get_live_hotels(
     if cached:
         return cached
 
-    dest = DESTINATIONS.get(city.lower(), DEFAULT_DEST)
+    dest = DESTINATIONS.get(city.strip().lower())
+    city_name = dest["name"] if dest else city.strip().title()
     hotels_list = []
+    available = False
 
     # Photon / OpenStreetMap Query (No key required)
-    url = f"https://photon.komoot.io/api/?q=resort+{dest['name']}&limit=6"
+    url = "https://photon.komoot.io/api/"
     try:
         with httpx.Client(timeout=4.0) as client:
-            resp = client.get(url, headers={"User-Agent": "YatraRVCE/1.0 (academic demo)"})
+            resp = client.get(url, params={"q": f"hotel {city_name}", "limit": 6}, headers={"User-Agent": "YatraRVCE/1.0"})
             if resp.status_code == 200:
                 features = resp.json().get("features") or []
+                available = True
                 for f in features:
                     props = f.get("properties") or {}
                     name = props.get("name")
                     if not name or len(name) < 3:
                         continue
-                    coords = f.get("geometry", {}).get("coordinates", [dest["lon"], dest["lat"]])
-                    locality = props.get("city") or props.get("district") or props.get("state") or dest["name"]
+                    coords = f.get("geometry", {}).get("coordinates") or []
+                    if len(coords) < 2 or props.get("countrycode") not in (None, "IN"):
+                        continue
+                    if props.get("osm_value") not in ("hotel", "guest_house", "hostel", "motel", "resort", "apartment"):
+                        continue
+                    locality = props.get("city") or props.get("district") or props.get("state") or city_name
                     
-                    # Generate deterministic realistic academic tariff based on name hash
-                    hash_val = sum(ord(c) for c in name)
-                    est_price = 2200 + (hash_val % 14) * 450
-
                     hotels_list.append({
                         "name": name,
                         "locality": f"{locality}, India",
                         "lat": coords[1],
                         "lon": coords[0],
-                        "est_cost_inr": est_price,
-                        "amenities": ["WiFi", "AC", "Breakfast Included", "Pool"],
-                        "cancellation": "Free Cancellation up to 24h before check-in",
-                        "live_source": "OpenStreetMap / Photon (Real Verified Place)",
+                        "live_source": "OpenStreetMap / Photon",
                     })
-    except Exception as exc:
-        logger.warning("Photon hotel fetch failed or timed out: %s. Using verified hotel catalog.", exc)
-
-    if not hotels_list:
-        for th in dest.get("typical_hotels", DEFAULT_DEST["typical_hotels"]):
-            hotels_list.append({
-                "name": th["name"],
-                "locality": th["locality"],
-                "lat": th["lat"],
-                "lon": th["lon"],
-                "est_cost_inr": th["est_cost_inr"],
-                "amenities": ["Verified Partner", "Instant Confirmation", "Free WiFi"],
-                "cancellation": "Free Cancellation up to 24h",
-                "live_source": "OpenStreetMap Verified Inventory",
-            })
+    except (httpx.HTTPError, ValueError, TypeError, IndexError) as exc:
+        logger.warning("Photon hotel lookup failed: %s", exc)
 
     result = {
-        "city": dest["name"],
+        "city": city_name,
         "total_found": len(hotels_list),
         "source": "OpenStreetMap / Photon (Public Unauthenticated POI Data)",
         "auth_required": False,
         "cost": "100% Free Open API",
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
+        "available": available,
         "hotels": hotels_list,
     }
     _set_cached(cache_key, result)
@@ -275,30 +226,32 @@ def get_live_weather(
     Live real-time weather powered by Open-Meteo.
     Requires ZERO API keys, ZERO login, and is completely free.
     """
-    dest = DESTINATIONS.get(city.lower(), DEFAULT_DEST)
+    dest = DESTINATIONS.get(city.strip().lower())
+    if not dest:
+        return {"city": city.strip().title(), "available": False, "coordinates": None, "weather": None}
     cache_key = f"weather_{city.lower()}"
     cached = _get_cached(cache_key)
     if cached:
         return cached
 
     url = f"https://api.open-meteo.com/v1/forecast?latitude={dest['lat']}&longitude={dest['lon']}&current_weather=true"
-    weather_data = {"temperature_c": 26.5, "windspeed_kmh": 12.0, "condition": "Sunny & Clear"}
+    weather_data = None
 
     try:
         with httpx.Client(timeout=4.0) as client:
             resp = client.get(url)
-            if resp.status_code == 200:
-                cw = resp.json().get("current_weather") or {}
-                temp = cw.get("temperature", 26.5)
-                wind = cw.get("windspeed", 12.0)
-                code = cw.get("weathercode", 0)
+            cw = resp.raise_for_status().json().get("current_weather") or {}
+            if all(cw.get(field) is not None for field in ("temperature", "windspeed", "weathercode")):
+                temp = cw["temperature"]
+                wind = cw["windspeed"]
+                code = cw["weathercode"]
                 cond = "Clear Skies" if code == 0 else "Partly Cloudy" if code in (1, 2, 3) else "Overcast / Light Rain"
                 weather_data = {
                     "temperature_c": temp,
                     "windspeed_kmh": wind,
                     "condition": cond,
                     "time": cw.get("time"),
-                    "source": "Open-Meteo (Real Live Satellite Data)",
+                    "source": "Open-Meteo",
                 }
     except Exception as exc:
         logger.warning("Open-Meteo weather fetch timed out: %s", exc)
@@ -306,6 +259,7 @@ def get_live_weather(
     result = {
         "city": dest["name"],
         "coordinates": {"lat": dest["lat"], "lon": dest["lon"]},
+        "available": weather_data is not None,
         "weather": weather_data,
         "auth_required": False,
         "cost": "100% Free Open API",

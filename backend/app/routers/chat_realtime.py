@@ -1,9 +1,9 @@
 import asyncio
 import json
 import logging
-from typing import Any, Optional
+from typing import Any
 
-from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from app.core.security import decode_access_token
 from app.repositories import chat_repo
@@ -25,8 +25,10 @@ async def _get_peer_user_ids(user_id: int) -> list[int]:
 
 
 @router.websocket("/live")
-async def chat_live_channel(socket: WebSocket, token: Optional[str] = Query(default=None)):
-    raw_token = token
+async def chat_live_channel(socket: WebSocket):
+    protocols = socket.scope.get("subprotocols", [])
+    protocol = "yatra.chat" if "yatra.chat" in protocols else None
+    raw_token = next((value.removeprefix("bearer.") for value in protocols if value.startswith("bearer.")), "")
     if not raw_token:
         auth_header = socket.headers.get("authorization") or ""
         if auth_header.lower().startswith("bearer "):
@@ -40,7 +42,7 @@ async def chat_live_channel(socket: WebSocket, token: Optional[str] = Query(defa
         await socket.close(code=4001, reason="Invalid or missing authentication token")
         return
 
-    await realtime_manager.connect(user_id, socket)
+    await realtime_manager.connect(user_id, socket, subprotocol=protocol)
     await asyncio.to_thread(chat_repo.update_user_last_seen, user_id)
 
     await realtime_manager.send_to_user(

@@ -1,5 +1,6 @@
 from typing import Any
 
+from app.core.db import get_pg_conn
 from app.core.exceptions import DomainError, NotFoundError
 from app.repositories import trip_repo
 from app.schemas.trip import ConstraintAdd, MemberAdd, TripCreate
@@ -26,14 +27,33 @@ def get_trip(trip_id: int) -> dict[str, Any]:
     return detail
 
 
+def require_trip_member(trip_id: int, user: dict) -> int:
+    user_id = int(user.get("user_id") or user["sub"])
+    if not trip_repo.is_trip_member(trip_id, user_id):
+        raise NotFoundError("Trip not found in your trips.")
+    return user_id
+
+
+def require_itinerary_member(itinerary_id: int | None, user: dict, *, leg_id: int | None = None, trip_id: int | None = None) -> int:
+    with get_pg_conn() as conn:
+        if leg_id is not None:
+            row = conn.execute(
+                "SELECT i.trip_id FROM itinerary i JOIN itinerary_leg l USING (itinerary_id) WHERE l.leg_id = %s",
+                (leg_id,),
+            ).fetchone()
+        else:
+            row = conn.execute("SELECT trip_id FROM itinerary WHERE itinerary_id = %s", (itinerary_id,)).fetchone()
+    if not row or (trip_id is not None and row["trip_id"] != trip_id):
+        raise NotFoundError("Itinerary or leg not found.")
+    return require_trip_member(row["trip_id"], user)
+
+
 def _require_member(trip_id: int, actor_user_id: int | None) -> dict[str, Any]:
+    if actor_user_id is not None:
+        require_trip_member(trip_id, {"user_id": actor_user_id})
     detail = trip_repo.get_trip_detail(trip_id)
     if not detail:
         raise NotFoundError(f"Trip {trip_id} not found")
-    if actor_user_id is not None:
-        members = detail.get("members") or []
-        if not any(int(m["user_id"]) == int(actor_user_id) for m in members):
-            raise DomainError("Only trip members can modify this trip.")
     return detail
 
 

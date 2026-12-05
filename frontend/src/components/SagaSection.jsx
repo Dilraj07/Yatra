@@ -95,7 +95,8 @@ export default function SagaSection({
         if (paymentDetails.verified_by_backend) {
           const sagaInfo = paymentDetails.backend_result?.saga;
           if (sagaInfo?.rolled_back) {
-            notify('error', `Booking rolled back & payment refunded (${sagaInfo.failure_reason}).`);
+            const outcome = paymentDetails.backend_result?.payment?.status === 'REFUNDED' ? 'Payment refunded.' : 'Refund not confirmed.';
+            notify('error', `Booking rolled back. ${outcome} ${sagaInfo.failure_reason || ''}`);
           } else {
             notify('success', `Payment captured (${paymentDetails.payment_id}) & booking synced.`);
           }

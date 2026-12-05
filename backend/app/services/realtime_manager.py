@@ -19,8 +19,8 @@ class ChatRealtimeManager:
     def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
 
-    async def connect(self, user_id: int, socket: WebSocket) -> None:
-        await socket.accept()
+    async def connect(self, user_id: int, socket: WebSocket, *, subprotocol: str | None = None) -> None:
+        await socket.accept(subprotocol=subprotocol)
         self._loop = asyncio.get_running_loop()
         uid = int(user_id)
         with self._lock:

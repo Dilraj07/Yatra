@@ -19,7 +19,6 @@ export default function TripChatHub({
   trips = [],
   tripDetail,
   itineraries = [],
-  allUsers = [],
   currentUser,
   onOpenAuth,
   onNavigateTab,
@@ -41,10 +40,12 @@ export default function TripChatHub({
   const [members, setMembers] = useState([]);
   const [myMembership, setMyMembership] = useState(null);
   const [messages, setMessages] = useState([]);
+  const [hasOlderMessages, setHasOlderMessages] = useState(false);
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const [tasks, setTasks] = useState([]);
   const [groupInvitations, setGroupInvitations] = useState([]);
   const [myInvitations, setMyInvitations] = useState([]);
-  const [platformUsers, setPlatformUsers] = useState(allUsers);
+  const [platformUsers, setPlatformUsers] = useState([]);
   const [onlineUserIds, setOnlineUserIds] = useState([]);
 
   const [typingMap, setTypingMap] = useState({});
@@ -63,6 +64,7 @@ export default function TripChatHub({
   const [planActions, setPlanActions] = useState([]);
   const [busyPlanActionId, setBusyPlanActionId] = useState(null);
   const [showNewModal, setShowNewModal] = useState(false);
+  const [inviteCode, setInviteCode] = useState(() => new URLSearchParams(window.location.search).get('invite') || '');
   const [showInvitesModal, setShowInvitesModal] = useState(false);
   const [forwardMsg, setForwardMsg] = useState(null);
 
@@ -75,6 +77,9 @@ export default function TripChatHub({
   const liveClientRef = useRef(null);
   const activeConvIdRef = useRef(null);
   const lastMsgIdRef = useRef(0);
+  const messageListRequestRef = useRef(0);
+  const isFilteredRef = useRef(false);
+  isFilteredRef.current = Boolean(searchQuery || onlyPinned || onlyBookmarked || threadRootId);
   const lastSyncedTripIdRef = useRef(null);
   const onNotifChangeRef = useRef(onNotificationStateChange);
   const onItinerarySyncedRef = useRef(onItinerarySynced);
@@ -83,12 +88,6 @@ export default function TripChatHub({
   onNotifChangeRef.current = onNotificationStateChange;
   onItinerarySyncedRef.current = onItinerarySynced;
   onRefreshRef.current = onRefresh;
-
-  useEffect(() => {
-    if (Array.isArray(allUsers) && allUsers.length > 0) {
-      setPlatformUsers((prev) => (prev.length > 0 ? prev : allUsers));
-    }
-  }, [allUsers]);
 
   useEffect(() => {
     activeConvIdRef.current = activeConvId;
@@ -113,7 +112,10 @@ export default function TripChatHub({
       const [convRes, invRes, usersRes] = await Promise.all([
         chatApi.listConversations(),
         chatApi.listMyInvitations().catch(() => ({ invitations: [] })),
-        chatApi.listPlatformUsers().catch(() => []),
+        chatApi.listPlatformUsers().catch((err) => {
+          showError(err.message);
+          return [];
+        }),
       ]);
       const list = convRes.conversations || [];
       setConversations(list);
@@ -153,6 +155,8 @@ export default function TripChatHub({
 
   const loadConversationData = useCallback(async (convId) => {
     if (!convId || !getChatAuthToken()) return;
+    const request = ++messageListRequestRef.current;
+    setHasOlderMessages(false);
     try {
       const [detailRes, msgRes, taskRes] = await Promise.all([
         chatApi.getConversation(convId),
@@ -165,6 +169,7 @@ export default function TripChatHub({
         }),
         chatApi.listTasks(convId),
       ]);
+      if (request !== messageListRequestRef.current || Number(convId) !== Number(activeConvIdRef.current)) return;
       setConvDetail(detailRes.conversation);
       setMyMembership(detailRes.my_membership);
       setMembers(detailRes.members || []);
@@ -172,6 +177,7 @@ export default function TripChatHub({
 
       const loadedMsgs = msgRes.messages || [];
       setMessages(loadedMsgs);
+      setHasOlderMessages(Boolean(msgRes.has_more));
       setTasks(taskRes.tasks || []);
 
       if (detailRes.conversation?.trip_id) {
@@ -180,6 +186,7 @@ export default function TripChatHub({
           chatApi.getTripPlanSnapshot(tId).catch(() => null),
           chatApi.listPlanActions(convId).catch(() => ({ plan_actions: [] })),
         ]).then(([snap, acts]) => {
+          if (request !== messageListRequestRef.current || Number(convId) !== Number(activeConvIdRef.current)) return;
           if (snap) setPlanSnapshot(snap);
           setPlanActions(acts?.plan_actions || []);
         });
@@ -188,7 +195,7 @@ export default function TripChatHub({
         setPlanActions([]);
       }
 
-      if (loadedMsgs.length > 0 && !searchQuery && !onlyPinned && !onlyBookmarked) {
+      if (loadedMsgs.length > 0 && !searchQuery && !onlyPinned && !onlyBookmarked && !threadRootId) {
         const latestId = loadedMsgs[loadedMsgs.length - 1].message_id;
         chatApi
           .markRead(convId, latestId)
@@ -202,9 +209,36 @@ export default function TripChatHub({
           .catch(() => {});
       }
     } catch (err) {
-      showError(err.message);
+      if (request === messageListRequestRef.current) showError(err.message);
     }
   }, [searchQuery, onlyPinned, onlyBookmarked, threadRootId]);
+
+  async function loadOlderMessages() {
+    if (loadingOlderMessages || !hasOlderMessages || !messages.length) return;
+    const conversationId = activeConvId;
+    const request = messageListRequestRef.current;
+    setLoadingOlderMessages(true);
+    try {
+      const result = await chatApi.listMessages(conversationId, {
+        before_id: messages[0].message_id,
+        search: searchQuery,
+        only_pinned: onlyPinned,
+        only_bookmarked: onlyBookmarked,
+        thread_root_id: threadRootId,
+        limit: 100,
+      });
+      if (request !== messageListRequestRef.current || Number(conversationId) !== Number(activeConvIdRef.current)) return;
+      setMessages((previous) => {
+        const existingIds = new Set(previous.map((message) => message.message_id));
+        return [...result.messages.filter((message) => !existingIds.has(message.message_id)), ...previous];
+      });
+      setHasOlderMessages(result.has_more);
+    } catch (err) {
+      if (request === messageListRequestRef.current) showError(err.message);
+    } finally {
+      setLoadingOlderMessages(false);
+    }
+  }
 
   const loadDrawerExtras = useCallback(async (convId, tab, membership) => {
     if (!convId || !getChatAuthToken()) return;
@@ -254,19 +288,27 @@ export default function TripChatHub({
         setRealtimeStatus(status);
         if (status === 'connected' && activeConvIdRef.current) {
           chatApi.listConversations().then((r) => setConversations(r.conversations || [])).catch(() => {});
-          if (lastMsgIdRef.current > 0) {
-            chatApi
-              .listMessages(activeConvIdRef.current, { after_id: lastMsgIdRef.current })
-              .then((r) => {
-                const missed = r.messages || [];
-                if (missed.length > 0) {
-                  setMessages((prev) => {
-                    const existingIds = new Set(prev.map((m) => m.message_id));
-                    return [...prev, ...missed.filter((m) => !existingIds.has(m.message_id))];
-                  });
-                }
-              })
-              .catch(() => {});
+          if (!isFilteredRef.current && lastMsgIdRef.current > 0) {
+            const conversationId = activeConvIdRef.current;
+            const request = messageListRequestRef.current;
+            const catchUp = async () => {
+              let cursor = lastMsgIdRef.current;
+              let hasMore = true;
+              while (hasMore) {
+                const result = await chatApi.listMessages(conversationId, { after_id: cursor });
+                if (activeConvIdRef.current !== conversationId || request !== messageListRequestRef.current || !result.messages.length) return;
+                setMessages((previous) => {
+                  const merged = new Map(previous.map((message) => [message.message_id, message]));
+                  result.messages.forEach((message) => merged.set(message.message_id, message));
+                  return [...merged.values()].sort((a, b) => a.message_id - b.message_id);
+                });
+                cursor = result.messages.at(-1).message_id;
+                hasMore = result.has_more;
+              }
+            };
+            catchUp().catch((err) => {
+              if (activeConvIdRef.current === conversationId && request === messageListRequestRef.current) showError(err.message);
+            });
           }
         }
       },
@@ -305,7 +347,7 @@ export default function TripChatHub({
 
         if (event === 'message_new' && data.message) {
           const msg = data.message;
-          if (isCurrent) {
+          if (isCurrent && !isFilteredRef.current) {
             setMessages((prev) => {
               if (prev.some((m) => m.message_id === msg.message_id)) return prev;
               return [...prev, msg];
@@ -441,6 +483,10 @@ export default function TripChatHub({
   }, [activeConvId, token, loadConversationData]);
 
   useEffect(() => {
+    if (token && inviteCode) setShowNewModal(true);
+  }, [token, inviteCode]);
+
+  useEffect(() => {
     if (activeConvId && drawerTab && token) {
       loadDrawerExtras(activeConvId, drawerTab, myMembership);
     }
@@ -474,9 +520,7 @@ export default function TripChatHub({
 
   const scheduledLegsCount = useMemo(() => {
     if (!linkedTrip) return 0;
-    const activeItin =
-      itineraries.find((i) => Number(i.trip_id) === Number(linkedTrip.trip_id)) ||
-      itineraries[0];
+    const activeItin = itineraries.find((i) => Number(i.trip_id) === Number(linkedTrip.trip_id));
     return Array.isArray(activeItin?.legs) ? activeItin.legs.length : 0;
   }, [linkedTrip, itineraries]);
 
@@ -504,7 +548,9 @@ export default function TripChatHub({
   async function handleSendMessage(payload) {
     if (!activeConvId) return;
     const res = await chatApi.sendMessage(activeConvId, payload);
-    setMessages((prev) => {
+    if (res.agent_error) showNotice(res.agent_error);
+    if (Number(activeConvIdRef.current) !== Number(activeConvId)) return;
+    if (!isFilteredRef.current) setMessages((prev) => {
       const next = [...prev];
       if (res.message && !next.some((m) => m.message_id === res.message.message_id)) {
         next.push(res.message);
@@ -512,7 +558,7 @@ export default function TripChatHub({
       if (res.agent_message && !next.some((m) => m.message_id === res.agent_message.message_id)) {
         next.push(res.agent_message);
       }
-      return next;
+      return next.sort((a, b) => a.message_id - b.message_id);
     });
     if (res.proposed_task) {
       chatApi.listTasks(activeConvId).then((r) => setTasks(r.tasks || [])).catch(() => {});
@@ -526,6 +572,8 @@ export default function TripChatHub({
     if (resolvedTripId) {
       if (!convDetail?.trip_id) {
         chatApi.getConversation(activeConvId).then((d) => setConvDetail(d.conversation)).catch(() => {});
+        lastSyncedTripIdRef.current = resolvedTripId;
+        setActiveTripId?.(resolvedTripId);
       }
       chatApi.getTripPlanSnapshot(resolvedTripId).then(setPlanSnapshot).catch(() => {});
       onRefresh?.(resolvedTripId);
@@ -629,10 +677,20 @@ export default function TripChatHub({
       customerEmail: activeUser?.email || 'traveler@yatra.local',
       tripId: convDetail.trip_id,
       itineraryId: targetItinId,
+      conversationId: activeConvId,
       purpose: 'ITINERARY_BOOKING',
       executeBooking: true,
       onSuccess: async (paymentDetails) => {
-        showNotice(`Payment captured (${paymentDetails.payment_id}) & booking confirmed.`);
+        const result = paymentDetails.backend_result;
+        if (result?.saga?.rolled_back) {
+          const outcome = result.payment?.status === 'REFUNDED' ? 'Payment refunded.' : 'Refund not confirmed.';
+          showError(`Booking rolled back. ${outcome} ${result.saga.failure_reason || ''}`);
+        } else if (result?.saga?.saga?.state === 'CONFIRMED') {
+          const mode = paymentDetails.gateway_mode === 'test' ? 'Razorpay test payment' : 'Payment';
+          showNotice(`${mode} captured. Booking confirmed.`);
+        } else {
+          showError('Payment was received. Booking confirmation is still pending.');
+        }
         setPlanSnapshot(await chatApi.getTripPlanSnapshot(convDetail.trip_id).catch(() => null));
         onRefresh?.(convDetail.trip_id);
       },
@@ -710,7 +768,7 @@ export default function TripChatHub({
     setActiveConvId(convId);
     setMobileShowChat(true);
     const chosen = conversations.find((c) => Number(c.conversation_id) === Number(convId));
-    if (chosen?.trip_id && setActiveTripId && Number(chosen.trip_id) !== Number(tripId)) {
+    if (chosen?.trip_id && trips.some((trip) => Number(trip.trip_id) === Number(chosen.trip_id)) && setActiveTripId && Number(chosen.trip_id) !== Number(tripId)) {
       lastSyncedTripIdRef.current = Number(chosen.trip_id);
       setActiveTripId(Number(chosen.trip_id));
     }
@@ -828,9 +886,12 @@ export default function TripChatHub({
         {/* Center: Main Group Discussion */}
         <div className={`${mobileShowChat ? 'flex' : 'hidden md:flex'} flex-1 min-w-0 h-full`}>
           <ChatWindow
-            conversation={convDetail}
+            conversation={Number(convDetail?.conversation_id) === Number(activeConvId) ? convDetail : null}
             members={members}
             messages={messages}
+            hasOlderMessages={hasOlderMessages}
+            loadingOlderMessages={loadingOlderMessages}
+            onLoadOlderMessages={loadOlderMessages}
             openTaskCount={openTaskCount}
             planSnapshot={planSnapshot}
             planActions={planActions}
@@ -992,7 +1053,15 @@ export default function TripChatHub({
       {/* Modals */}
       <NewConversationModal
         open={showNewModal}
-        onClose={() => setShowNewModal(false)}
+        initialInviteCode={inviteCode}
+        onClose={() => {
+          setShowNewModal(false);
+          if (!inviteCode) return;
+          setInviteCode('');
+          const url = new URL(window.location.href);
+          url.searchParams.delete('invite');
+          window.history.replaceState(null, '', url);
+        }}
         currentUserId={currentUserId}
         platformUsers={platformUsers}
         trips={trips}

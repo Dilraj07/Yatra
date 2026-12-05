@@ -17,8 +17,7 @@ def create_proposal(raised_by: int, payload: ProposalCreate) -> dict[str, Any]:
 
 
 def cast_vote(proposal_id: int, acting_user_id: int, payload: VoteCast) -> dict[str, Any]:
-    voter_id = payload.user_id or acting_user_id
-    return voting_repo.upsert_vote(proposal_id, voter_id, payload.choice)
+    return voting_repo.upsert_vote(proposal_id, acting_user_id, payload.choice)
 
 
 def approve_itinerary(itinerary_id: int) -> dict[str, Any]:

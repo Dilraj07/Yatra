@@ -13,8 +13,8 @@ def _uid(current_user: dict) -> int:
 
 
 @router.get("")
-def list_trips():
-    return trip_repo.list_trips()
+def list_trips(current_user: dict = Depends(get_current_user)):
+    return trip_repo.list_trips(_uid(current_user))
 
 
 @router.post("", status_code=201)
@@ -23,7 +23,8 @@ def create_trip(payload: TripCreate, current_user: dict = Depends(get_current_us
 
 
 @router.get("/{trip_id}")
-def get_trip_detail(trip_id: int):
+def get_trip_detail(trip_id: int, current_user: dict = Depends(get_current_user)):
+    trip_service.require_trip_member(trip_id, current_user)
     return trip_service.get_trip(trip_id)
 
 

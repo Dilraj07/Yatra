@@ -3,13 +3,13 @@ import { Sparkles, CalendarClock, Trash2 } from 'lucide-react';
 import { apiRequest } from '../api/client';
 
 export default function PlannerSection({ activeTripId, tripDetail, itineraries, onRefresh, notify }) {
-  const [prompt, setPrompt] = useState('Plan a 3-day Goa & Hampi trip under 25000 INR');
+  const [prompt, setPrompt] = useState('');
   const [loading, setLoading] = useState(false);
 
-  const [legTitle, setLegTitle] = useState('Palolem Beach Kayaking & Heritage Tour');
-  const [spanStart, setSpanStart] = useState('2026-12-18T08:00');
-  const [spanEnd, setSpanEnd] = useState('2026-12-18T09:30');
-  const [legCost, setLegCost] = useState(1200);
+  const [legTitle, setLegTitle] = useState('');
+  const [spanStart, setSpanStart] = useState(() => tripDetail?.trip?.start_date ? `${tripDetail.trip.start_date}T08:00` : '');
+  const [spanEnd, setSpanEnd] = useState(() => tripDetail?.trip?.start_date ? `${tripDetail.trip.start_date}T09:30` : '');
+  const [legCost, setLegCost] = useState('');
 
   async function handleAiDraft(e) {
     e.preventDefault();
@@ -84,7 +84,7 @@ export default function PlannerSection({ activeTripId, tripDetail, itineraries, 
 
       <div className="editorial-card">
         <form onSubmit={handleAiDraft} className="flex flex-col md:flex-row gap-3">
-          <input className="field-input flex-1" value={prompt} onChange={(e) => setPrompt(e.target.value)} required />
+          <input aria-label="Plan request" placeholder="Describe the destination, dates, and budget for this trip" className="field-input flex-1" value={prompt} onChange={(e) => setPrompt(e.target.value)} required />
           <button type="submit" disabled={loading} className="btn-magenta shrink-0">
             <Sparkles className="w-4 h-4" /> {loading ? 'Generating...' : 'Generate Plan'}
           </button>
@@ -93,6 +93,7 @@ export default function PlannerSection({ activeTripId, tripDetail, itineraries, 
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="lg:col-span-2 space-y-4">
+          {!itineraries.length && <p className="editorial-card text-sm">This trip has no itinerary yet.</p>}
           {itineraries.map((it) => (
             <div key={it.itinerary_id} className="editorial-card space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-hairline-soft">

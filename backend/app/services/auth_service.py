@@ -1,6 +1,8 @@
+import secrets
 from typing import Any
 
 import httpx
+import jwt
 
 from app.core.config import settings
 from app.core.exceptions import UnauthorizedError
@@ -30,36 +32,41 @@ def login_user(payload: LoginRequest) -> dict[str, Any]:
     return {"access_token": token, "token_type": "bearer", "user": user}
 
 
-def sync_clerk_user(payload: ClerkSyncRequest) -> dict[str, Any]:
-    email = payload.email.lower().strip()
-    if settings.clerk_secret_key:
-        if not payload.clerk_id:
-            raise UnauthorizedError("Clerk user ID is required for verification.")
-        try:
-            with httpx.Client(timeout=6.0) as client:
-                r = client.get(
-                    f"https://api.clerk.com/v1/users/{payload.clerk_id}",
-                    headers={"Authorization": f"Bearer {settings.clerk_secret_key}"},
-                )
-            if r.status_code != 200:
+def _verify_clerk_profile(token: str, clerk_id: str, email: str) -> None:
+    if not settings.clerk_secret_key:
+        raise UnauthorizedError("Clerk sign-in is unavailable until the server is configured.")
+
+    headers = {"Authorization": f"Bearer {settings.clerk_secret_key}"}
+    try:
+        key_id = jwt.get_unverified_header(token)["kid"]
+        with httpx.Client(base_url="https://api.clerk.com/v1", timeout=6.0, headers=headers) as client:
+            jwks = client.get("/jwks").raise_for_status().json()
+            key = next(key for key in jwks["keys"] if key["kid"] == key_id)
+            claims = jwt.decode(token, jwt.PyJWK.from_dict(key).key, algorithms=["RS256"], options={
+                "require": ["sub", "sid", "exp", "nbf", "iat", "azp"],
+            })
+            authorized_origins = {origin.strip() for origin in settings.cors_origins.split(",")}
+            if claims["sub"] != clerk_id or claims["azp"] not in authorized_origins:
                 raise UnauthorizedError("Invalid Clerk user session.")
-            clerk_emails = {
-                (e.get("email_address") or "").lower().strip()
-                for e in (r.json().get("email_addresses") or [])
-            }
-            if email not in clerk_emails:
-                raise UnauthorizedError("Clerk user email mismatch.")
-        except UnauthorizedError:
-            raise
-        except Exception as exc:
-            raise UnauthorizedError(f"Clerk verification failed: {exc}") from exc
-    elif not settings.allow_sandbox_fallback and not settings.dev_auth_bypass:
-        raise UnauthorizedError("CLERK_SECRET_KEY is required in production.")
+            profile = client.get(f"/users/{clerk_id}").raise_for_status().json()
+    except (httpx.HTTPError, jwt.PyJWTError, KeyError, StopIteration, TypeError, ValueError) as exc:
+        raise UnauthorizedError("Invalid or expired Clerk user session.") from exc
+
+    if not any(
+        (address.get("verification") or {}).get("status") == "verified"
+        and address.get("email_address", "").lower() == email
+        for address in profile.get("email_addresses", [])
+    ):
+        raise UnauthorizedError("The Clerk account must verify this email address.")
+
+
+def sync_clerk_user(payload: ClerkSyncRequest, session_token: str = "") -> dict[str, Any]:
+    email = payload.email.lower().strip()
+    _verify_clerk_profile(session_token, payload.clerk_id or "", email)
 
     user = user_repo.get_user_by_email(email)
     if not user:
-        # Generate pseudo-hash for OAuth user
-        pw_hash = hash_password(f"clerk_oauth_{payload.clerk_id or email}")
+        pw_hash = hash_password(secrets.token_urlsafe(48))
         user = user_repo.create_user(
             email=email,
             full_name=payload.full_name.strip() or "Traveler",

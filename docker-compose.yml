@@ -15,6 +15,7 @@ services:
       - ./database/migrations/002_group_chat_system.sql:/docker-entrypoint-initdb.d/03_002_group_chat_system.sql:ro
       - ./database/migrations/003_agent_plan_orchestration.sql:/docker-entrypoint-initdb.d/04_003_agent_plan_orchestration.sql:ro
       - ./database/migrations/004_payment_system.sql:/docker-entrypoint-initdb.d/05_004_payment_system.sql:ro
+      - ./database/migrations/005_chat_email_invitations.sql:/docker-entrypoint-initdb.d/06_005_chat_email_invitations.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-yatra} -d ${POSTGRES_DB:-yatra_db}"]
       interval: 5s
@@ -39,6 +40,9 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     container_name: yatra_backend
+    volumes:
+      - ./database/migrations:/database/migrations:ro
+      - yatra_upload_data:/app/uploads
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-yatra}:${POSTGRES_PASSWORD:-yatra_secret}@postgres:5432/${POSTGRES_DB:-yatra_db}
       MONGO_URL: mongodb://mongo:27017
@@ -58,6 +62,13 @@ services:
       RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-}
       SERPAPI_API_KEY: ${SERPAPI_API_KEY:-}
       CLERK_SECRET_KEY: ${CLERK_SECRET_KEY:-}
+      CHAT_INVITE_BASE_URL: ${CHAT_INVITE_BASE_URL:-http://localhost:5173}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_SECURITY: ${SMTP_SECURITY:-starttls}
     ports:
       - "8000:8000"
     depends_on:
@@ -79,3 +90,4 @@ services:
 volumes:
   yatra_pg_data:
   yatra_mongo_data:
+  yatra_upload_data:

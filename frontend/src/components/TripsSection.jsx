@@ -26,8 +26,8 @@ export default function TripsSection({
 
   // New Trip Form State
   const [title, setTitle] = useState('');
-  const [startDate, setStartDate] = useState('2026-12-22');
-  const [endDate, setEndDate] = useState('2026-12-25');
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
   const [quorumPct, setQuorumPct] = useState(67);
   const [orgBudget, setOrgBudget] = useState(18000);
   const [orgCity, setOrgCity] = useState('Bengaluru');

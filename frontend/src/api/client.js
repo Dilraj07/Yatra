@@ -23,38 +23,22 @@ export function clearAuthSession() {
   localStorage.removeItem('yatra_user');
 }
 
-export async function clerkSync(clerkUser) {
+export async function clerkSync(clerkUser, sessionToken) {
   const email = clerkUser?.primaryEmailAddress?.emailAddress || clerkUser?.emailAddresses?.[0]?.emailAddress || `${clerkUser.id}@clerk.local`;
   const fullName = clerkUser?.fullName || clerkUser?.firstName || 'Traveler';
   const clerkId = clerkUser?.id || '';
   const avatarUrl = clerkUser?.imageUrl || '';
 
-  try {
-    const res = await apiRequest('/api/auth/clerk-sync', {
-      method: 'POST',
-      body: JSON.stringify({
-        email,
-        full_name: fullName,
-        clerk_id: clerkId,
-        avatar_url: avatarUrl,
-      }),
-    });
-    setAuthSession(res.access_token, res.user);
-    return res.user;
-  } catch (err) {
-    if (!DEMO_MODE) throw err;
-    console.warn('Backend clerk-sync unavailable, using local session fallback:', err);
-    const fallbackUser = {
-      user_id: 100,
-      full_name: fullName,
-      email: email,
-      role: 'MEMBER',
-      avatar_url: avatarUrl,
-      clerk_id: clerkId,
-    };
-    setAuthSession(`clerk_tok_${clerkId}`, fallbackUser);
-    return fallbackUser;
-  }
+  if (!sessionToken) throw new Error('Clerk sign-in has expired. Please sign in again.');
+  const res = await apiRequest('/api/auth/clerk-sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${sessionToken}` },
+    body: JSON.stringify({ email, full_name: fullName, clerk_id: clerkId, avatar_url: avatarUrl }),
+  });
+  if (!res?.access_token || !res.user) throw new Error('Could not open your Yatra account.');
+  const user = { ...res.user, clerk_id: clerkId };
+  setAuthSession(res.access_token, user);
+  return user;
 }
 
 export function getStoredUser() {
@@ -388,6 +372,8 @@ const MOCK_DATA = {
 };
 
 export async function apiRequest(path, options = {}) {
+  const tripResource = /^\/api\/(trips|itineraries|voting|expenses|payments|saga|inventory)(?:[/?]|$)/.test(path);
+  const allowDemo = DEMO_MODE && !tripResource;
   const token = getToken();
   const headers = {
     'Content-Type': 'application/json',
@@ -406,7 +392,7 @@ export async function apiRequest(path, options = {}) {
     }
 
     if (!res.ok) {
-      if (DEMO_MODE) {
+      if (allowDemo) {
         if (options.method && options.method !== 'GET') {
           const mocked = _handleMockMutation(path, options);
           if (mocked) return mocked;
@@ -428,7 +414,7 @@ export async function apiRequest(path, options = {}) {
     }
     return data;
   } catch (netErr) {
-    if (!DEMO_MODE) throw netErr;
+    if (!allowDemo) throw netErr;
     // Only in explicit VITE_DEMO_MODE=true: return pre-seeded mock data when backend is offline
     if (options.method && options.method !== 'GET') {
       const mocked = _handleMockMutation(path, options);

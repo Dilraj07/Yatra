@@ -172,10 +172,13 @@ export const chatApi = {
       body: form,
     });
   },
-  getAttachmentUrl: (attachmentId) => {
-    const token = getChatAuthToken();
-    const qs = token ? `?token=${encodeURIComponent(token)}` : '';
-    return `/api/chat/attachments/${attachmentId}${qs}`;
+  downloadAttachment: async (attachmentId, signal) => {
+    const response = await fetch(`/api/chat/attachments/${attachmentId}`, {
+      headers: { Authorization: `Bearer ${getChatAuthToken() || ''}` },
+      signal,
+    });
+    if (!response.ok) throw new Error('Attachment could not be downloaded.');
+    return response.blob();
   },
 
   // Agent Operations
@@ -214,7 +217,7 @@ export const chatApi = {
     chatFetch('/api/chat/notifications/read-all', { method: 'POST' }),
 
   // Users & Trip Itineraries / Plan Agent
-  listPlatformUsers: () => chatFetch('/api/auth/users'),
+  listPlatformUsers: () => chatFetch('/api/chat/users'),
   listTripItineraries: (tripId) => chatFetch(`/api/itineraries/trip/${tripId}`),
   getTripPlanSnapshot: (tripId) => chatFetch(`/api/itineraries/trip/${tripId}/snapshot`),
   updateLeg: (legId, payload) =>

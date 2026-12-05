@@ -8,13 +8,14 @@ export function NewConversationModal({
   currentUserId,
   platformUsers = [],
   trips = [],
+  initialInviteCode = '',
   onCreated,
 }) {
   const [tab, setTab] = useState('GROUP'); // 'GROUP' | 'DIRECT' | 'CODE'
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [tripId, setTripId] = useState('');
-  const [agentMode, setAgentMode] = useState('ACTIVE');
+  const [agentMode, setAgentMode] = useState('OBSERVE');
   const [selectedIds, setSelectedIds] = useState([]);
   const [targetUserId, setTargetUserId] = useState('');
   const [inviteCode, setInviteCode] = useState('');
@@ -25,8 +26,12 @@ export function NewConversationModal({
     if (open) {
       setError('');
       setSubmitting(false);
+      if (initialInviteCode) {
+        setTab('CODE');
+        setInviteCode(initialInviteCode);
+      }
     }
-  }, [open]);
+  }, [open, initialInviteCode]);
 
   if (!open) return null;
 

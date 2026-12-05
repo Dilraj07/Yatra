@@ -110,7 +110,7 @@ def test_chat_plan_agent_full_lifecycle():
             assert "Train" in agent_body or "TRANSFER" in agent_body
             assert len(agent_body.splitlines()) <= 7
 
-            snap1 = client.get(f"/api/itineraries/trip/{trip_id}/snapshot").json()
+            snap1 = client.get(f"/api/itineraries/trip/{trip_id}/snapshot", headers=h1).json()
             assert snap1["readiness"]["has_itinerary"] is True
             assert snap1["readiness"]["leg_count"] >= 2
             assert any(l["kind"] == "TRANSFER" for l in snap1["active_itinerary"]["legs"])
@@ -124,7 +124,7 @@ def test_chat_plan_agent_full_lifecycle():
             assert followup_plane.status_code == 201, followup_plane.text
             assert followup_plane.json()["proposed_task"] is None
             assert "FLIGHT" in followup_plane.json()["agent_message"]["body"]
-            snap1b = client.get(f"/api/itineraries/trip/{trip_id}/snapshot").json()
+            snap1b = client.get(f"/api/itineraries/trip/{trip_id}/snapshot", headers=h1).json()
             assert any(l["kind"] == "FLIGHT" for l in snap1b["active_itinerary"]["legs"])
 
             followup_car = client.post(
@@ -267,7 +267,7 @@ def test_goal1_rbac_oversell_gist_overlap_holds_and_realtime():
                 json={"body": "@copilot plan a Hampi trip by bus"},
             )
             assert d_res.status_code == 201
-            snap = client.get(f"/api/itineraries/trip/{trip_id}/snapshot").json()
+            snap = client.get(f"/api/itineraries/trip/{trip_id}/snapshot", headers=h1).json()
             itin_id = snap["active_itinerary"]["itinerary_id"]
             existing_leg = snap["active_itinerary"]["legs"][0]
 
@@ -347,7 +347,7 @@ def test_goal1_rbac_oversell_gist_overlap_holds_and_realtime():
             assert any(a["action_id"] == over_aid and a["status"] == "PENDING_CONFIRMATION" for a in actions_after_fail)
 
             # Valid hold (2 seats) + real-time WS broadcast check
-            with client.websocket_connect(f"/api/chat/live?token={u2['token']}") as sock2:
+            with client.websocket_connect("/api/chat/live", subprotocols=["yatra.chat", f"bearer.{u2['token']}"]) as sock2:
                 init_evt = sock2.receive_json()
                 assert init_evt["event"] == "connected"
 
@@ -420,7 +420,7 @@ def test_goal1_rbac_oversell_gist_overlap_holds_and_realtime():
                 json={"action": "CONFIRM"},
             )
             assert swap_ok.status_code == 200
-            snap_after_swap = client.get(f"/api/itineraries/trip/{trip_id}/snapshot").json()
+            snap_after_swap = client.get(f"/api/itineraries/trip/{trip_id}/snapshot", headers=h1).json()
             assert any(l["kind"] == "FLIGHT" for l in snap_after_swap["active_itinerary"]["legs"])
 
             # 6) CONFIRMED itinerary blocks direct leg edits/deletes (409)

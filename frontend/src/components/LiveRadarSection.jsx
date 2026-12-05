@@ -1,14 +1,12 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Plane,
   Building,
   Sun,
   Wind,
   RefreshCw,
-  CreditCard,
 } from 'lucide-react';
 import { apiRequest } from '../api/client';
-import { openRazorpayCheckout } from '../api/payment';
 
 const PRESET_CITIES = [
   { id: 'goa', name: 'Goa', iata: 'GOI' },
@@ -18,24 +16,32 @@ const PRESET_CITIES = [
   { id: 'jaipur', name: 'Jaipur', iata: 'JAI' },
 ];
 
-export default function LiveRadarSection({ activeTripId, notify }) {
-  const [selectedCity, setSelectedCity] = useState('goa');
+export default function LiveRadarSection({ tripDetail, itineraries = [], currentUser, notify }) {
+  const trip = tripDetail?.trip;
+  const itinerary = itineraries[0];
+  const travelLegs = (itinerary?.legs || []).filter((leg) => ['FLIGHT', 'HOTEL', 'TRANSFER'].includes(leg.kind));
+  const destination = travelLegs.find((leg) => leg.supplier_meta?.destination)?.supplier_meta.destination || '';
+  const joiningCity = tripDetail?.members?.find((member) => member.user_id === currentUser?.user_id)?.joining_city;
+  const [selectedCity, setSelectedCity] = useState(() => destination.trim().toLowerCase());
   const [customCity, setCustomCity] = useState('');
   const [loading, setLoading] = useState(false);
 
   const [flightsData, setFlightsData] = useState(null);
   const [hotelsData, setHotelsData] = useState(null);
   const [weatherData, setWeatherData] = useState(null);
-  const [fareOrigin, setFareOrigin] = useState('DEL');
-  const [fareDate, setFareDate] = useState(() => new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10));
+  const [fareOrigin, setFareOrigin] = useState(() => PRESET_CITIES.find((city) => city.id === joiningCity?.trim().toLowerCase())?.iata || '');
+  const [fareDate, setFareDate] = useState(() => travelLegs.find((leg) => leg.kind === 'FLIGHT')?.span_start?.slice(0, 10) || trip?.start_date || '');
   const [faresData, setFaresData] = useState(null);
   const [faresLoading, setFaresLoading] = useState(false);
-  const [hotelCheckIn, setHotelCheckIn] = useState(() => new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10));
-  const [hotelCheckOut, setHotelCheckOut] = useState(() => new Date(Date.now() + 9 * 86400000).toISOString().slice(0, 10));
+  const [hotelCheckIn, setHotelCheckIn] = useState(() => travelLegs.find((leg) => leg.kind === 'HOTEL')?.span_start?.slice(0, 10) || trip?.start_date || '');
+  const [hotelCheckOut, setHotelCheckOut] = useState(trip?.end_date || '');
   const [hotelPricesData, setHotelPricesData] = useState(null);
   const [hotelPricesLoading, setHotelPricesLoading] = useState(false);
 
+  const feedRequest = useRef(0);
+
   const fetchLiveFeeds = useCallback(async (cityKey) => {
+    const request = ++feedRequest.current;
     setLoading(true);
     try {
       const city = cityKey || selectedCity;
@@ -45,35 +51,47 @@ export default function LiveRadarSection({ activeTripId, notify }) {
         apiRequest(`/api/radar/weather?city=${encodeURIComponent(city)}`).catch(() => null),
       ]);
 
-      if (flightsRes) setFlightsData(flightsRes);
-      if (hotelsRes) setHotelsData(hotelsRes);
-      if (weatherRes) setWeatherData(weatherRes);
+      if (request !== feedRequest.current) return;
+      setFlightsData(flightsRes);
+      setHotelsData(hotelsRes);
+      setWeatherData(weatherRes);
     } catch (err) {
       if (notify) notify('error', 'Could not load flights & stays: ' + err.message);
     } finally {
-      setLoading(false);
+      if (request === feedRequest.current) setLoading(false);
     }
   }, [selectedCity, notify]);
 
   // Initial load and on city change
   useEffect(() => {
-    fetchLiveFeeds(selectedCity);
+    if (selectedCity) fetchLiveFeeds(selectedCity);
   }, [selectedCity, fetchLiveFeeds]);
 
   function handleCityChange(cityId) {
-    setSelectedCity(cityId);
     setCustomCity('');
+    if (cityId === selectedCity) return;
+    setSelectedCity(cityId);
+    setFaresData(null);
+    setHotelPricesData(null);
+    setFlightsData(null);
+    setHotelsData(null);
+    setWeatherData(null);
   }
 
   function handleSearchSubmit(e) {
     e.preventDefault();
     if (!customCity.trim()) return;
-    setSelectedCity(customCity.trim().toLowerCase());
+    handleCityChange(customCity.trim().toLowerCase());
   }
 
   async function handleCheckFares(e) {
     if (e) e.preventDefault();
-    const destIata = PRESET_CITIES.find((c) => c.id === selectedCity)?.iata || 'GOI';
+    const destIata = PRESET_CITIES.find((city) => city.id === selectedCity)?.iata;
+    if (!destIata) {
+      notify?.('error', 'Choose a listed destination to check airfares.');
+      setFaresLoading(false);
+      return;
+    }
     setFaresLoading(true);
     try {
       const res = await apiRequest(
@@ -102,58 +120,21 @@ export default function LiveRadarSection({ activeTripId, notify }) {
     }
   }
 
-  async function handleBookHotel(hotel) {
-    openRazorpayCheckout({
-      amountInr: hotel.est_cost_inr || 4500,
-      description: `Instant Live Booking: ${hotel.name}`,
-      notes: {
-        hotel_name: hotel.name,
-        locality: hotel.locality,
-        trip_id: String(activeTripId || 1),
-        source: 'Accommodations Live Radar',
-      },
-      onSuccess: (paymentResp) => {
-        if (notify) {
-          notify(
-            'success',
-            `Confirmed! Room booked at ${hotel.name}. Payment ID: ${paymentResp.payment_id}`
-          );
-        }
-      },
-      onFailure: (err) => {
-        if (notify) notify('error', err.description || err.message);
-      },
-    });
-  }
-
-  async function handleBookFlight(flight) {
-    const flightCost = flight.price_inr || flight.est_cost_inr || 3400;
-    openRazorpayCheckout({
-      amountInr: flightCost,
-      title: `${flight.airline} (${flight.callsign || flight.flight_number || 'Flight'}) Air Seat`,
-      description: `Commercial Air Seat to ${selectedCity?.toUpperCase() || 'Destination'}`,
-      notes: {
-        callsign: flight.callsign,
-        airline: flight.airline,
-        trip_id: String(activeTripId || 1),
-        source: 'Airspace Live Radar',
-      },
-      onSuccess: (paymentResp) => {
-        if (notify) {
-          notify(
-            'success',
-            `Confirmed! Air seat reserved on ${flight.airline} (${flight.callsign}). Payment ID: ${paymentResp.payment_id}`
-          );
-        }
-      },
-      onFailure: (err) => {
-        if (notify) notify('error', err.description || err.message || 'Payment declined');
-      },
-    });
-  }
-
   return (
     <div className="space-y-6">
+      <section className="editorial-card space-y-3">
+        <h2 className="font-bold">Flights, stays, and transport on this itinerary</h2>
+        {!travelLegs.length && <p className="text-sm text-black/60">This trip has no scheduled flights, stays, or transfers yet.</p>}
+        {travelLegs.map((leg) => (
+          <div key={leg.leg_id} className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline py-2 text-sm">
+            <div>
+              <div className="font-semibold">{leg.title}</div>
+              <div className="text-xs text-black/60">{leg.kind === 'HOTEL' ? 'Stay' : leg.kind === 'FLIGHT' ? 'Flight' : 'Transfer'}{leg.span_start ? ` · ${new Date(leg.span_start).toLocaleString('en-IN')}` : ''}</div>
+            </div>
+            <span>₹{Number(leg.est_cost_inr || 0).toLocaleString('en-IN')} estimated</span>
+          </div>
+        ))}
+      </section>
       {/* Header Banner */}
       <div className="bg-white border border-hairline rounded-2xl p-6 shadow-xs">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -162,13 +143,13 @@ export default function LiveRadarSection({ activeTripId, notify }) {
               Flights & Stays
             </h1>
             <p className="text-xs text-black/60">
-              Compare live flights, hotels, and weather for your destination.
+              Search flights, stays, and weather for this trip.
             </p>
           </div>
 
           <button
             onClick={() => fetchLiveFeeds(selectedCity)}
-            disabled={loading}
+            disabled={!selectedCity || loading}
             className="btn-primary text-xs py-2 px-4 flex items-center gap-1.5 cursor-pointer shadow-xs shrink-0 self-start md:self-auto"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -211,6 +192,7 @@ export default function LiveRadarSection({ activeTripId, notify }) {
           </form>
         </div>
 
+        {!loading && !weatherData?.weather && <p className="text-xs text-black/60">Current weather is unavailable.</p>}
         {/* Live Weather Widget */}
         {weatherData?.weather && (
           <div className="rounded-xl bg-surface-soft p-3.5 flex flex-wrap items-center justify-between gap-4 border border-hairline">
@@ -259,7 +241,9 @@ export default function LiveRadarSection({ activeTripId, notify }) {
               value={fareOrigin}
               onChange={(e) => setFareOrigin(e.target.value)}
               className="text-xs font-mono bg-white border border-hairline rounded-lg px-2 py-1.5"
+              required
             >
+              <option value="">Origin airport</option>
               <option value="DEL">DEL (Delhi)</option>
               <option value="BOM">BOM (Mumbai)</option>
               <option value="BLR">BLR (Bengaluru)</option>
@@ -274,7 +258,7 @@ export default function LiveRadarSection({ activeTripId, notify }) {
             />
             <button
               type="submit"
-              disabled={faresLoading}
+              disabled={faresLoading || !selectedCity || !fareOrigin || !fareDate}
               className="btn-secondary text-xs py-1.5 px-3"
             >
               {faresLoading ? 'Checking...' : 'Check INR Fares'}
@@ -303,15 +287,6 @@ export default function LiveRadarSection({ activeTripId, notify }) {
                     <span className="font-mono font-bold text-black">
                       {f.price_inr ? `INR ${Number(f.price_inr).toLocaleString('en-IN')}` : 'N/A'}
                     </span>
-                    {f.price_inr && (
-                      <button
-                        type="button"
-                        onClick={() => handleBookFlight(f)}
-                        className="btn-success py-1 px-2.5 rounded-pill text-[11px] font-semibold cursor-pointer"
-                      >
-                        Book
-                      </button>
-                    )}
                   </div>
                 </div>
               ))}
@@ -339,7 +314,7 @@ export default function LiveRadarSection({ activeTripId, notify }) {
                   </span>
                 </div>
 
-                <div className="grid grid-cols-3 gap-2 text-xs font-mono text-black/60 pt-2 border-t border-hairline">
+                <div className="grid grid-cols-2 gap-2 text-xs font-mono text-black/60 pt-2 border-t border-hairline">
                   <div>
                     <span className="text-[10px] block text-black/40">ALTITUDE</span>
                     <span className="font-bold text-black">
@@ -352,26 +327,13 @@ export default function LiveRadarSection({ activeTripId, notify }) {
                       {flight.speed_kmh ? flight.speed_kmh + ' km/h' : 'N/A'}
                     </span>
                   </div>
-                  <div>
-                    <span className="text-[10px] block text-black/40">FARE</span>
-                    <span className="font-bold text-black">₹3,400</span>
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-end pt-2 border-t border-hairline">
-                  <button
-                    onClick={() => handleBookFlight(flight)}
-                    className="btn-success py-1 px-3.5 rounded-pill text-xs flex items-center gap-1.5 transition-all shadow-xs active:scale-95 cursor-pointer font-semibold"
-                  >
-                    <CreditCard className="w-3.5 h-3.5" /> Book Flight
-                  </button>
                 </div>
               </div>
             ))}
 
             {(!flightsData?.flights || flightsData.flights.length === 0) && (
               <div className="p-8 text-center text-xs text-black/50 font-mono">
-                No flights shown yet. Click Refresh to check again.
+                {loading ? 'Loading aircraft?' : flightsData?.available ? 'No aircraft reported in this area.' : 'Aircraft telemetry is unavailable.'}
               </div>
             )}
           </div>
@@ -406,7 +368,7 @@ export default function LiveRadarSection({ activeTripId, notify }) {
             />
             <button
               type="submit"
-              disabled={hotelPricesLoading}
+              disabled={hotelPricesLoading || !selectedCity || !hotelCheckIn || !hotelCheckOut}
               className="btn-secondary text-xs py-1.5 px-3"
             >
               {hotelPricesLoading ? 'Checking...' : 'Check INR Rates'}
@@ -435,18 +397,8 @@ export default function LiveRadarSection({ activeTripId, notify }) {
                     <span className="font-mono font-bold text-black">
                       {h.price_per_night_inr ? `INR ${Number(h.price_per_night_inr).toLocaleString('en-IN')}/nt` : 'N/A'}
                     </span>
-                    {h.price_per_night_inr && (
-                      <button
-                        type="button"
-                        onClick={() => handleBookHotel({
-                          name: h.name,
-                          locality: h.hotel_class || hotelPricesData.city,
-                          est_cost_inr: h.price_per_night_inr,
-                        })}
-                        className="btn-success py-1 px-2.5 rounded-pill text-[11px] font-semibold cursor-pointer"
-                      >
-                        Book
-                      </button>
+                    {h.link?.startsWith('https://') && (
+                      <a href={h.link} target="_blank" rel="noreferrer" className="btn-secondary py-1 px-2.5 text-[11px]">Hotel site</a>
                     )}
                   </div>
                 </div>
@@ -460,44 +412,14 @@ export default function LiveRadarSection({ activeTripId, notify }) {
                 key={hotel.name + idx}
                 className="rounded-xl bg-surface-soft p-3.5 space-y-2.5 border border-hairline shadow-2xs hover:border-black/30 transition-colors"
               >
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <h4 className="font-bold text-sm text-black">{hotel.name}</h4>
-                    <p className="text-xs text-black/60 mt-0.5">{hotel.locality}</p>
-                  </div>
-                  <div className="text-right shrink-0">
-                    <span className="font-mono font-bold text-sm text-black">
-                      ₹{hotel.est_cost_inr?.toLocaleString()}
-                    </span>
-                    <span className="text-[10px] block text-black/40">/ night</span>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-hairline">
-                  <div className="flex flex-wrap gap-1">
-                    {(hotel.amenities || ['WiFi', 'AC']).slice(0, 3).map((am, i) => (
-                      <span
-                        key={i}
-                        className="text-[10px] font-mono bg-white px-2 py-0.5 rounded-md border border-hairline text-black/70"
-                      >
-                        {am}
-                      </span>
-                    ))}
-                  </div>
-
-                  <button
-                    onClick={() => handleBookHotel(hotel)}
-                    className="btn-success py-1.5 px-3.5 rounded-pill text-xs flex items-center gap-1.5 transition-all shadow-xs active:scale-95 cursor-pointer font-semibold"
-                  >
-                    <CreditCard className="w-3.5 h-3.5" /> Book Stay
-                  </button>
-                </div>
+                <h4 className="font-bold text-sm text-black">{hotel.name}</h4>
+                <p className="text-xs text-black/60">{hotel.locality}</p>
               </div>
             ))}
 
             {(!hotelsData?.hotels || hotelsData.hotels.length === 0) && (
               <div className="p-8 text-center text-xs text-black/50 font-mono">
-                Querying verified accommodation properties...
+                {loading ? 'Loading hotel locations?' : hotelsData?.available ? 'No hotel locations found.' : 'Hotel locations are unavailable.'}
               </div>
             )}
           </div>

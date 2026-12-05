@@ -32,9 +32,9 @@ export class ChatRealtimeClient {
 
     this.onStatusChange?.('connecting');
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${window.location.host}/api/chat/live?token=${encodeURIComponent(token)}`;
+    const url = `${proto}//${window.location.host}/api/chat/live`;
 
-    const socket = new WebSocket(url);
+    const socket = new WebSocket(url, ['yatra.chat', `bearer.${token}`]);
     this.socket = socket;
 
     socket.onopen = () => {

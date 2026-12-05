@@ -25,6 +25,13 @@ def get_user_by_email(email: str) -> dict[str, Any] | None:
             return cur.fetchone()
 
 
+def list_chat_users() -> list[dict[str, Any]]:
+    with get_pg_conn() as conn:
+        return conn.execute(
+            "SELECT user_id, full_name, home_city, avatar_url FROM app_user ORDER BY full_name, user_id"
+        ).fetchall()
+
+
 _FALLBACK_USERS = [
     {"user_id": 1, "email": "dilraj@yatra.local", "full_name": "Dilraj Singh", "home_city": "Bengaluru", "created_at": "2026-11-20T10:00:00Z"},
     {"user_id": 2, "email": "arya@yatra.local", "full_name": "Arya Wadhwa", "home_city": "Delhi", "created_at": "2026-11-20T10:00:00Z"},

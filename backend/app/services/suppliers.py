@@ -191,8 +191,8 @@ def charge_payment_razorpay(
     return resp
 
 
-def refund_payment_razorpay(trip_id: int, saga_id: int, payment_id: str, amount_inr: float) -> dict[str, Any]:
-    if settings.razorpay_key_id and settings.razorpay_key_secret and str(payment_id).startswith("pay_"):
+def refund_payment_razorpay(trip_id: int, saga_id: int, payment_id: str, amount_inr: float, *, require_gateway: bool = False) -> dict[str, Any]:
+    if require_gateway:
         try:
             with httpx.Client(timeout=10.0) as client:
                 r = client.post(
@@ -207,6 +207,7 @@ def refund_payment_razorpay(trip_id: int, saga_id: int, payment_id: str, amount_
                     return resp
         except Exception as exc:
             _log_snapshot(trip_id, saga_id, "razorpay", "refund_fallback", {"payment_id": payment_id, "reason": str(exc)}, {}, "sandbox_local")
+        raise RuntimeError("Razorpay did not confirm the refund.")
 
     resp = {"status": "refunded", "refund_id": f"rfnd_{uuid.uuid4().hex[:12]}", "payment_id": payment_id}
     _log_snapshot(trip_id, saga_id, "razorpay", "refund_payment", {"payment_id": payment_id, "amount_inr": amount_inr}, resp, "sandbox_local")

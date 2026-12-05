@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 class PaymentOrderCreate(BaseModel):
     trip_id: int = Field(gt=0)
     itinerary_id: Optional[int] = Field(default=None, gt=0)
+    conversation_id: Optional[int] = Field(default=None, gt=0)
     amount_inr: Optional[float] = Field(default=None, gt=0)
     purpose: Literal["ITINERARY_BOOKING", "PER_MEMBER_SHARE", "EXPENSE_SETTLEMENT"] = "ITINERARY_BOOKING"
     description: str = Field(default="", max_length=300)

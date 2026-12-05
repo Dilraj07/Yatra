@@ -43,10 +43,64 @@ function formatDateHeading(iso) {
   return d.toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' });
 }
 
+function MessageAttachment({ attachment }) {
+  const [preview, setPreview] = useState('');
+  const [error, setError] = useState('');
+  const [downloading, setDownloading] = useState(false);
+  const attachmentId = attachment.attachment_id;
+  const canPreview = /^image\/(?:png|jpeg|gif|webp|avif)$/.test(attachment.content_type);
+
+  useEffect(() => {
+    if (!canPreview) return;
+    const controller = new AbortController();
+    let url;
+    chatApi.downloadAttachment(attachmentId, controller.signal).then((blob) => {
+      if (controller.signal.aborted) return;
+      url = URL.createObjectURL(blob);
+      setPreview(url);
+    }).catch(() => {});
+    return () => {
+      controller.abort();
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [attachmentId, canPreview]);
+
+  async function download() {
+    setDownloading(true);
+    setError('');
+    try {
+      const url = preview || URL.createObjectURL(await chatApi.downloadAttachment(attachmentId));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = attachment.file_name;
+      link.click();
+      if (!preview) setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setDownloading(false);
+    }
+  }
+
+  return (
+    <div>
+      {preview && <img src={preview} alt={attachment.file_name} className="max-h-52 rounded-lg object-contain" />}
+      <button type="button" onClick={download} disabled={downloading} className="flex w-full items-center justify-between gap-2 rounded-lg border border-hairline bg-white px-2.5 py-1.5 text-xs text-black hover:bg-surface-soft">
+        <span className="truncate font-medium">{downloading ? 'Downloading…' : attachment.file_name}</span>
+        <Download className="h-3.5 w-3.5 shrink-0" />
+      </button>
+      {error && <p role="alert" className="text-xs text-red-700">{error}</p>}
+    </div>
+  );
+}
+
 export default function ChatWindow({
   conversation,
   members = [],
   messages = [],
+  hasOlderMessages,
+  loadingOlderMessages,
+  onLoadOlderMessages,
   openTaskCount = 0,
   planSnapshot = null,
   planActions = [],
@@ -87,6 +141,8 @@ export default function ChatWindow({
   const [editingId, setEditingId] = useState(null);
   const [editDraft, setEditDraft] = useState('');
   const endRef = useRef(null);
+  const streamRef = useRef(null);
+  const latestMessageId = messages.at(-1)?.message_id;
 
   useEffect(() => {
     setReplyTo(null);
@@ -98,7 +154,18 @@ export default function ChatWindow({
     if (!searchQuery && !onlyPinned && !onlyBookmarked) {
       endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
-  }, [messages.length, conversation?.conversation_id]);
+  }, [latestMessageId, conversation?.conversation_id]);
+
+  async function loadOlder() {
+    const stream = streamRef.current;
+    if (!stream) return;
+    const oldHeight = stream.scrollHeight;
+    const oldTop = stream.scrollTop;
+    await onLoadOlderMessages();
+    requestAnimationFrame(() => {
+      if (streamRef.current === stream) stream.scrollTop = oldTop + stream.scrollHeight - oldHeight;
+    });
+  }
 
   const pinnedList = useMemo(
     () => messages.filter((m) => m.is_pinned && !m.is_deleted),
@@ -380,7 +447,12 @@ export default function ChatWindow({
       )}
 
       {/* Message Stream */}
-      <div className="flex-1 overflow-y-auto px-3 sm:px-5 py-4 space-y-2.5">
+      <div ref={streamRef} className="flex-1 overflow-y-auto px-3 sm:px-5 py-4 space-y-2.5">
+        {hasOlderMessages && (
+          <button type="button" onClick={loadOlder} disabled={loadingOlderMessages} className="mx-auto block rounded-pill border border-hairline px-3 py-1.5 text-xs font-semibold disabled:opacity-50">
+            {loadingOlderMessages ? 'Loading…' : 'Load older messages'}
+          </button>
+        )}
         {messages.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center text-xs text-black/55 px-6">
             <p>Start the discussion below, or type <strong>@copilot</strong> to propose a task.</p>
@@ -491,36 +563,9 @@ export default function ChatWindow({
                       msg.attachments_json.length > 0 &&
                       !msg.is_deleted && (
                         <div className="mt-2 space-y-1.5">
-                          {msg.attachments_json.map((att, idx) => {
-                            const url = chatApi.getAttachmentUrl(att.attachment_id);
-                            const isImg = (att.content_type || '').startsWith('image/');
-                            return isImg ? (
-                              <a
-                                key={`${att.attachment_id}-${idx}`}
-                                href={url}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="block overflow-hidden rounded-xl border border-hairline"
-                              >
-                                <img
-                                  src={url}
-                                  alt={att.file_name}
-                                  className="max-h-52 w-auto object-cover"
-                                />
-                              </a>
-                            ) : (
-                              <a
-                                key={`${att.attachment_id}-${idx}`}
-                                href={url}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-hairline bg-white text-black text-xs hover:bg-surface-soft"
-                              >
-                                <span className="truncate font-medium">{att.file_name}</span>
-                                <Download className="w-3.5 h-3.5 shrink-0" />
-                              </a>
-                            );
-                          })}
+                          {msg.attachments_json.map((attachment, index) => (
+                            <MessageAttachment key={`${attachment.attachment_id}-${index}`} attachment={attachment} />
+                          ))}
                         </div>
                       )}
 
@@ -825,6 +870,7 @@ export default function ChatWindow({
       </div>
 
       <ChatComposer
+        key={conversation.conversation_id}
         conversationId={conversation.conversation_id}
         members={members}
         canSend={myMembership?.can_send !== false}

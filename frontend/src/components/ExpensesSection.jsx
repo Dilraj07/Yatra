@@ -5,7 +5,7 @@ import { openRazorpayCheckout } from '../api/payment';
 
 export default function ExpensesSection({ activeTripId, tripDetail, finances, onRefresh, notify }) {
   const [description, setDescription] = useState('');
-  const [amount, setAmount] = useState(2400);
+  const [amount, setAmount] = useState('');
   const [payerId, setPayerId] = useState('');
 
   async function handleAdd(e) {

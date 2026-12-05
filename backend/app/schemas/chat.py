@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Any, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, EmailStr, Field
 
 
 class ChatMessageIn(BaseModel):
@@ -25,7 +25,7 @@ class ConversationCreate(BaseModel):
     member_ids: list[int] = Field(default_factory=list)
     target_user_id: Optional[int] = Field(default=None, gt=0)
     agent_enabled: bool = True
-    agent_mode: Literal["ACTIVE", "OBSERVE", "OFF"] = "ACTIVE"
+    agent_mode: Literal["ACTIVE", "OBSERVE", "OFF"] = "OBSERVE"
 
 
 class ConversationUpdate(BaseModel):
@@ -55,6 +55,7 @@ class ChatMemberRoleUpdate(BaseModel):
 
 class InvitationCreate(BaseModel):
     invited_user_id: Optional[int] = Field(default=None, gt=0)
+    invited_email: EmailStr | None = None
     role: Literal["ADMIN", "MODERATOR", "MEMBER"] = "MEMBER"
     max_uses: int = Field(default=1, ge=1, le=100)
     expires_hours: int = Field(default=72, ge=1, le=720)
