@@ -17,6 +17,11 @@ def list_trips(current_user: dict = Depends(get_current_user)):
     return trip_repo.list_trips(_uid(current_user))
 
 
+@router.get("/grouped-overview")
+def get_grouped_overview(current_user: dict = Depends(get_current_user)):
+    return trip_repo.get_grouped_overview(_uid(current_user))
+
+
 @router.post("", status_code=201)
 def create_trip(payload: TripCreate, current_user: dict = Depends(get_current_user)):
     return trip_service.create_trip(_uid(current_user), payload)

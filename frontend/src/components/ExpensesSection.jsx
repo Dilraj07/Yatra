@@ -1,12 +1,28 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ArrowRight, CreditCard } from 'lucide-react';
 import { apiRequest, settleSplitTransfer } from '../api/client';
 import { openRazorpayCheckout } from '../api/payment';
+import TripContextBar from './TripContextBar';
+import { formatTripWindow } from '../utils/tripUtils';
 
-export default function ExpensesSection({ activeTripId, tripDetail, finances, onRefresh, notify }) {
+export default function ExpensesSection({
+  activeTripId,
+  tripDetail,
+  trips = [],
+  groupedOverview = [],
+  finances,
+  onSelectTrip,
+  onRefresh,
+  notify,
+}) {
+  const [viewMode, setViewMode] = useState('active');
   const [description, setDescription] = useState('');
   const [amount, setAmount] = useState('');
   const [payerId, setPayerId] = useState('');
+
+  useEffect(() => {
+    setPayerId('');
+  }, [activeTripId]);
 
   async function handleAdd(e) {
     e.preventDefault();
@@ -40,6 +56,41 @@ export default function ExpensesSection({ activeTripId, tripDetail, finances, on
         <p className="text-xs text-ink/70 mt-1">Track group spending and settle what you owe.</p>
       </div>
 
+      <TripContextBar
+        tripDetail={tripDetail}
+        tripsCount={trips.length}
+        viewMode={viewMode}
+        onViewModeChange={setViewMode}
+      />
+
+      {viewMode === 'grouped' ? (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {(groupedOverview.length > 0 ? groupedOverview : trips).map((g) => (
+            <div key={g.trip_id} className="editorial-card space-y-2.5">
+              <div className="flex items-start justify-between gap-2 pb-2 border-b border-hairline-soft">
+                <div>
+                  <span className="font-bold text-sm text-black block">{g.title}</span>
+                  <span className="text-xs font-mono text-ink/55">{formatTripWindow(g.start_date, g.end_date)}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelectTrip?.(Number(g.trip_id));
+                    setViewMode('active');
+                  }}
+                  className="btn-secondary text-xs py-1 px-3 cursor-pointer"
+                >
+                  Open Ledger
+                </button>
+              </div>
+              <div className="flex justify-between items-center text-sm font-mono">
+                <span className="text-ink/70">{g.expense_count || 0} expenses logged</span>
+                <span className="font-bold text-black">₹{Number(g.expense_total_inr || 0).toLocaleString()}</span>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : (
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="editorial-card lg:col-span-2 space-y-5">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -112,6 +163,7 @@ export default function ExpensesSection({ activeTripId, tripDetail, finances, on
           </form>
         </div>
       </div>
+      )}
     </div>
   );
 }

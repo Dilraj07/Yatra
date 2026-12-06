@@ -15,13 +15,37 @@ logger = logging.getLogger("yatra.db")
 pg_pool: ConnectionPool | None = None
 mongo_client: MongoClient | None = None
 
-_MIGRATIONS_DIR = Path(__file__).resolve().parents[3] / "database" / "migrations"
+_DB_DIR = Path(__file__).resolve().parents[3] / "database"
+_MIGRATIONS_DIR = _DB_DIR / "migrations"
+
+
+def _bootstrap_base_schema() -> None:
+    """Apply schema.sql and seed.sql when connecting to an empty PostgreSQL database."""
+    schema_path = _DB_DIR / "schema.sql"
+    if pg_pool is None or not schema_path.exists():
+        return
+    try:
+        with pg_pool.connection(timeout=5.0) as conn:
+            row = conn.execute("SELECT to_regclass('public.app_user') AS tbl").fetchone()
+            if row and row.get("tbl"):
+                return
+            conn.execute(schema_path.read_text(encoding="utf-8"))
+            seed_path = _DB_DIR / "seed.sql"
+            if seed_path.exists():
+                conn.execute(seed_path.read_text(encoding="utf-8"))
+            conn.commit()
+        logger.info("Bootstrapped base schema and seed data into PostgreSQL.")
+    except Exception as exc:
+        if not settings.allow_sandbox_fallback:
+            raise RuntimeError(f"Base schema bootstrap failed in strict mode: {exc}") from exc
+        logger.warning("Base schema bootstrap skipped/deferred: %s", exc)
 
 
 def ensure_chat_schema() -> None:
-    """Apply idempotent chat/agent/task/plan migrations if PostgreSQL is reachable."""
+    """Bootstrap base schema on empty DB, then apply idempotent migrations."""
     if pg_pool is None:
         return
+    _bootstrap_base_schema()
     for filename in (
         "002_group_chat_system.sql",
         "003_agent_plan_orchestration.sql",
@@ -53,7 +77,11 @@ def init_db() -> None:
         open=True,
     )
     ensure_chat_schema()
-    mongo_client = MongoClient(settings.mongo_url, serverSelectionTimeoutMS=1500)
+    mongo_client = (
+        MongoClient(settings.mongo_url, serverSelectionTimeoutMS=1500)
+        if settings.mongo_url.strip()
+        else None
+    )
 
 
 def close_db() -> None:

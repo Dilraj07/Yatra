@@ -6,8 +6,22 @@
  * UI never crashes or shows a blank screen.
  */
 
-const API_BASE = '';
+export const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
 const DEMO_MODE = import.meta.env.VITE_DEMO_MODE === 'true';
+
+export function apiUrl(path) {
+  if (!path || path.startsWith('http://') || path.startsWith('https://')) return path;
+  return `${API_BASE}${path.startsWith('/') ? '' : '/'}${path}`;
+}
+
+export function wsUrl(path) {
+  if (API_BASE) {
+    const wsBase = API_BASE.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
+    return `${wsBase}${path.startsWith('/') ? '' : '/'}${path}`;
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}${path.startsWith('/') ? '' : '/'}${path}`;
+}
 
 export function getToken() {
   return localStorage.getItem('yatra_token') || (DEMO_MODE ? 'demo_token' : '');

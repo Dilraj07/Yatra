@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Play,
   RotateCcw,
@@ -9,6 +9,8 @@ import {
 } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import { openRazorpayCheckout } from '../api/payment';
+import TripContextBar from './TripContextBar';
+import { formatTripWindow } from '../utils/tripUtils';
 
 const PAY_STATUS_STYLES = {
   CAPTURED: 'bg-emerald-500/20 text-emerald-200 border-emerald-400/30',
@@ -19,17 +21,26 @@ const PAY_STATUS_STYLES = {
 
 export default function SagaSection({
   activeTripId,
+  tripDetail = null,
+  trips = [],
+  groupedOverview = [],
   itineraries = [],
   sagas = [],
   paymentSummary = null,
   currentUser = null,
+  onSelectTrip,
   onRefresh,
   notify,
 }) {
+  const [viewMode, setViewMode] = useState('active');
   const [selectedItinId, setSelectedItinId] = useState('');
   const [failurePoint, setFailurePoint] = useState('');
   const [running, setRunning] = useState(false);
   const [refundingId, setRefundingId] = useState(null);
+
+  useEffect(() => {
+    setSelectedItinId('');
+  }, [activeTripId]);
 
   const selectedItin = useMemo(() => {
     const idNum = Number(selectedItinId || itineraries[0]?.itinerary_id || 0);
@@ -168,6 +179,71 @@ export default function SagaSection({
           </button>
         </div>
       </div>
+
+      <TripContextBar
+        tripDetail={tripDetail}
+        itineraries={itineraries}
+        tripsCount={trips.length}
+        viewMode={viewMode}
+        onViewModeChange={setViewMode}
+        dark
+      />
+
+      {viewMode === 'grouped' ? (
+        <div className="space-y-4">
+          {(groupedOverview.length > 0 ? groupedOverview : trips).map((g) => {
+            const gPayments = g.payments || [];
+            const gSagas = g.sagas || [];
+            const isCurrent = Number(g.trip_id) === Number(activeTripId);
+            return (
+              <div key={g.trip_id} className="rounded-xl bg-white/10 border border-white/20 p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-white/15">
+                  <div>
+                    <h3 className="font-bold text-base text-white">{g.title}</h3>
+                    <div className="text-xs font-mono text-white/70">
+                      {formatTripWindow(g.start_date, g.end_date)} · Captured: ₹{Number(g.total_captured_inr || 0).toLocaleString()} · Bookings: {gSagas.length}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectTrip?.(Number(g.trip_id));
+                      setViewMode('active');
+                    }}
+                    className={`text-xs py-1.5 px-3 rounded-pill font-semibold cursor-pointer ${
+                      isCurrent ? 'bg-white text-black' : 'bg-white/15 hover:bg-white/25 text-white border border-white/25'
+                    }`}
+                  >
+                    {isCurrent ? 'Active Trip' : 'Switch & Pay'}
+                  </button>
+                </div>
+
+                {!g.can_view_payments ? (
+                  <p className="text-xs text-white/65">Sign in as a trip member to inspect payment records for this trip.</p>
+                ) : gPayments.length === 0 && gSagas.length === 0 ? (
+                  <p className="text-xs text-white/65">No payments or bookings recorded for this trip yet.</p>
+                ) : (
+                  <div className="space-y-2">
+                    {gPayments.map((p) => (
+                      <div key={p.payment_id} className="rounded-lg bg-white/10 px-3.5 py-2 flex justify-between items-center text-xs">
+                        <span>{p.payer_name || `Member #${p.user_id}`} · {p.purpose} · {p.status}</span>
+                        <span className="font-mono font-bold">₹{Number(p.amount_inr).toLocaleString()}</span>
+                      </div>
+                    ))}
+                    {gSagas.map((s) => (
+                      <div key={s.saga_id} className="rounded-lg bg-white/5 px-3.5 py-2 flex justify-between items-center text-xs font-mono text-white/80">
+                        <span>Booking #{s.saga_id} · Itinerary v{s.itinerary_version}</span>
+                        <span>{s.state}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <>
 
       {/* Payment Summary & Per-Member Shares */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -319,6 +395,8 @@ export default function SagaSection({
           </div>
         ))}
       </div>
+        </>
+      )}
     </div>
   );
 }

@@ -1,3 +1,5 @@
+import { apiUrl } from './client';
+
 /**
  * Real-time Chat, Group RBAC, Operational Task, and Notification API client.
  * Zero mock fallback: HTTP errors (401/403/404/409) propagate directly to the UI.
@@ -41,7 +43,7 @@ async function chatFetch(path, options = {}) {
     ...(options.headers || {}),
   };
 
-  const res = await fetch(path, {
+  const res = await fetch(apiUrl(path), {
     ...options,
     headers,
   });
@@ -173,7 +175,7 @@ export const chatApi = {
     });
   },
   downloadAttachment: async (attachmentId, signal) => {
-    const response = await fetch(`/api/chat/attachments/${attachmentId}`, {
+    const response = await fetch(apiUrl(`/api/chat/attachments/${attachmentId}`), {
       headers: { Authorization: `Bearer ${getChatAuthToken() || ''}` },
       signal,
     });

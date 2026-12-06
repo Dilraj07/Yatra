@@ -259,3 +259,140 @@ def update_trip_preferences(
                     (round(float(budget_ceiling), 2), trip_id),
                 )
             conn.commit()
+
+
+def get_grouped_overview(actor_user_id: int) -> list[dict[str, Any]]:
+    """Return every trip the user belongs to, paired with its own itineraries, proposals, payments, sagas, holds, and expenses."""
+    trips = list_trips(actor_user_id)
+    if not trips:
+        return []
+
+    trip_map: dict[int, dict[str, Any]] = {}
+    for t in trips:
+        tid = int(t["trip_id"])
+        trip_map[tid] = {
+            **t,
+            "itineraries": [],
+            "proposals": [],
+            "sagas": [],
+            "holds": [],
+            "payments": [],
+            "total_captured_inr": 0.0,
+            "total_refunded_inr": 0.0,
+            "expense_total_inr": 0.0,
+            "expense_count": 0,
+            "can_view_payments": False,
+        }
+
+    try:
+        with get_pg_conn() as conn:
+            with conn.cursor() as cur:
+                # 1. Itineraries + cost/leg count per trip
+                cur.execute(
+                    "SELECT i.itinerary_id, i.trip_id, i.version, i.status, i.summary, i.created_at, "
+                    "COUNT(il.leg_id) AS leg_count, "
+                    "COALESCE(SUM(il.est_cost_inr), 0)::float8 AS total_cost_inr "
+                    "FROM itinerary i "
+                    "LEFT JOIN itinerary_leg il ON il.itinerary_id = i.itinerary_id "
+                    "GROUP BY i.itinerary_id "
+                    "ORDER BY i.trip_id DESC, i.version DESC"
+                )
+                for row in cur.fetchall():
+                    bucket = trip_map.get(int(row["trip_id"]))
+                    if bucket:
+                        bucket["itineraries"].append(row)
+
+                # 2. Proposals + vote tallies per trip
+                cur.execute(
+                    "SELECT p.proposal_id, p.trip_id, p.itinerary_id, p.closed, i.version AS itinerary_version, "
+                    "i.summary AS itinerary_summary, i.status AS itinerary_status, "
+                    "COUNT(*) FILTER (WHERE v.choice = 'APPROVE') AS approve_count, "
+                    "COUNT(*) FILTER (WHERE v.choice = 'REJECT') AS reject_count "
+                    "FROM proposal p "
+                    "JOIN itinerary i ON i.itinerary_id = p.itinerary_id "
+                    "LEFT JOIN vote v ON v.proposal_id = p.proposal_id "
+                    "GROUP BY p.proposal_id, i.itinerary_id "
+                    "ORDER BY p.proposal_id DESC"
+                )
+                for row in cur.fetchall():
+                    bucket = trip_map.get(int(row["trip_id"]))
+                    if bucket:
+                        bucket["proposals"].append(row)
+
+                # 3. Booking sagas per trip
+                cur.execute(
+                    "SELECT bs.saga_id, bs.itinerary_id, bs.state, bs.started_at, bs.finished_at, "
+                    "i.trip_id, i.version AS itinerary_version "
+                    "FROM booking_saga bs "
+                    "JOIN itinerary i ON i.itinerary_id = bs.itinerary_id "
+                    "ORDER BY bs.saga_id DESC"
+                )
+                for row in cur.fetchall():
+                    bucket = trip_map.get(int(row["trip_id"]))
+                    if bucket:
+                        bucket["sagas"].append(row)
+
+                # 4. Ticket holds linked to each trip via itinerary_leg
+                cur.execute(
+                    "SELECT sh.hold_id, sh.slot_id, sh.leg_id, sh.seats, sh.state, sh.created_at, "
+                    "cs.circuit, p.name AS poi_name, p.city AS poi_city, i.trip_id "
+                    "FROM slot_hold sh "
+                    "JOIN capacity_slot cs ON cs.slot_id = sh.slot_id "
+                    "JOIN poi p ON p.poi_id = cs.poi_id "
+                    "JOIN itinerary_leg il ON il.leg_id = sh.leg_id "
+                    "JOIN itinerary i ON i.itinerary_id = il.itinerary_id "
+                    "ORDER BY sh.hold_id DESC"
+                )
+                for row in cur.fetchall():
+                    bucket = trip_map.get(int(row["trip_id"]))
+                    if bucket:
+                        bucket["holds"].append(row)
+
+                # 5. Expense totals per trip
+                cur.execute(
+                    "SELECT trip_id, COUNT(*) AS expense_count, "
+                    "COALESCE(SUM(amount * fx_to_inr), 0)::float8 AS expense_total_inr "
+                    "FROM expense GROUP BY trip_id"
+                )
+                for row in cur.fetchall():
+                    bucket = trip_map.get(int(row["trip_id"]))
+                    if bucket:
+                        bucket["expense_count"] = int(row["expense_count"])
+                        bucket["expense_total_inr"] = round(float(row["expense_total_inr"]), 2)
+
+                # 6. Payments per trip (scoped to trips the signed-in user belongs to)
+                if actor_user_id is not None:
+                    cur.execute(
+                        "SELECT trip_id FROM trip_member WHERE user_id = %s",
+                        (int(actor_user_id),),
+                    )
+                    member_trip_ids = {int(r["trip_id"]) for r in cur.fetchall()}
+                    for tid in member_trip_ids:
+                        if tid in trip_map:
+                            trip_map[tid]["can_view_payments"] = True
+                    if member_trip_ids:
+                        cur.execute(
+                            "SELECT p.payment_id, p.trip_id, p.user_id, u.full_name AS payer_name, "
+                            "p.itinerary_id, p.purpose, p.payment_method, p.razorpay_order_id, "
+                            "p.razorpay_payment_id, p.amount_inr::float8 AS amount_inr, p.status, p.created_at "
+                            "FROM payment p JOIN app_user u ON u.user_id = p.user_id "
+                            "WHERE p.trip_id = ANY(%s) ORDER BY p.created_at DESC, p.payment_id DESC",
+                            (list(member_trip_ids),),
+                        )
+                        for row in cur.fetchall():
+                            bucket = trip_map.get(int(row["trip_id"]))
+                            if not bucket:
+                                continue
+                            bucket["payments"].append(row)
+                            if row["status"] == "CAPTURED":
+                                bucket["total_captured_inr"] = round(
+                                    bucket["total_captured_inr"] + float(row["amount_inr"]), 2
+                                )
+                            elif row["status"] == "REFUNDED":
+                                bucket["total_refunded_inr"] = round(
+                                    bucket["total_refunded_inr"] + float(row["amount_inr"]), 2
+                                )
+    except Exception:
+        pass
+
+    return list(trip_map.values())

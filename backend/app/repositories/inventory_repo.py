@@ -241,10 +241,14 @@ def list_holds(limit: int = 50) -> list[dict[str, Any]]:
         with get_pg_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT sh.*, cs.circuit, p.name AS poi_name "
+                    "SELECT sh.*, cs.circuit, p.name AS poi_name, p.city AS poi_city, "
+                    "i.trip_id, t.title AS trip_title "
                     "FROM slot_hold sh "
                     "JOIN capacity_slot cs ON cs.slot_id = sh.slot_id "
                     "JOIN poi p ON p.poi_id = cs.poi_id "
+                    "LEFT JOIN itinerary_leg il ON il.leg_id = sh.leg_id "
+                    "LEFT JOIN itinerary i ON i.itinerary_id = il.itinerary_id "
+                    "LEFT JOIN trip t ON t.trip_id = i.trip_id "
                     "ORDER BY sh.hold_id DESC LIMIT %s",
                     (limit,),
                 )

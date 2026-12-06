@@ -1,0 +1,55 @@
+name: Yatra CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: yatra
+          POSTGRES_PASSWORD: yatra_secret
+          POSTGRES_DB: yatra_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install backend dependencies
+        working-directory: backend
+        run: pip install -r requirements.txt
+      - name: Initialize schema & run pytest
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql://yatra:yatra_secret@localhost:5432/yatra_db
+          MONGO_URL: ""
+        run: |
+          PGPASSWORD=yatra_secret psql -h localhost -U yatra -d yatra_db -f ../database/schema.sql
+          PGPASSWORD=yatra_secret psql -h localhost -U yatra -d yatra_db -f ../database/seed.sql
+          pytest -v
+
+  frontend-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install & build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build

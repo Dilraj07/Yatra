@@ -117,3 +117,14 @@ def get_current_user(
             detail="Authentication required. Please sign in.",
         )
     return decode_access_token(credentials.credentials)
+
+
+def get_optional_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+) -> Optional[dict[str, Any]]:
+    if not credentials or not credentials.credentials:
+        return None
+    try:
+        return decode_access_token(credentials.credentials)
+    except HTTPException:
+        return None

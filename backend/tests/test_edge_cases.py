@@ -1,0 +1,403 @@
+from datetime import date
+from decimal import Decimal
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.core.config import settings
+from app.core.exceptions import DomainError, UnauthorizedError
+from app.main import app
+
+
+def test_radar_flight_prices_unconfigured_and_parsed_with_cache(monkeypatch):
+    import app.routers.radar as radar_mod
+
+    radar_mod._CACHE.clear()
+    monkeypatch.setattr(radar_mod.settings, "serpapi_api_key", "")
+    client = TestClient(app)
+
+    unconf = client.get("/api/radar/flight-prices?origin=del&destination=goi&outbound_date=2026-12-18")
+    assert unconf.status_code == 200
+    assert unconf.json()["configured"] is False
+    assert unconf.json()["origin"] == "DEL"
+
+    calls = {"n": 0}
+
+    class FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "best_flights": [
+                    {
+                        "total_duration": 150,
+                        "price": 8450,
+                        "flights": [
+                            {
+                                "airline": "IndiGo",
+                                "flight_number": "6E 357",
+                                "departure_airport": {"id": "DEL", "time": "2026-12-18 19:20"},
+                                "arrival_airport": {"id": "GOI", "time": "2026-12-18 21:50"},
+                            }
+                        ],
+                    }
+                ],
+                "other_flights": [],
+            }
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, params=None):
+            calls["n"] += 1
+            return FakeResp()
+
+    radar_mod._CACHE.clear()
+    monkeypatch.setattr(radar_mod.settings, "serpapi_api_key", "serp_test_key")
+    monkeypatch.setattr(radar_mod.httpx, "Client", FakeClient)
+
+    r1 = client.get("/api/radar/flight-prices?origin=del&destination=goi&outbound_date=2026-12-18")
+    r2 = client.get("/api/radar/flight-prices?origin=DEL&destination=GOI&outbound_date=2026-12-18")
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert calls["n"] == 1
+    body = r1.json()
+    assert body["configured"] is True
+    assert body["flights"][0]["airline"] == "IndiGo"
+    assert body["flights"][0]["price_inr"] == 8450
+    assert body["flights"][0]["stops"] == 0
+
+
+def test_radar_hotel_prices_parsed_and_error_fallback(monkeypatch):
+    import app.routers.radar as radar_mod
+
+    class FakeHotelResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "properties": [
+                    {
+                        "name": "Taj Holiday Village",
+                        "hotel_class": "5-star hotel",
+                        "overall_rating": 4.8,
+                        "reviews": 4120,
+                        "rate_per_night": {"extracted_lowest": 14500},
+                        "total_rate": {"extracted_lowest": 29000},
+                        "gps_coordinates": {"latitude": 15.5, "longitude": 73.76},
+                        "link": "https://example.com/taj",
+                    }
+                ]
+            }
+
+    class OkClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, params=None):
+            return FakeHotelResp()
+
+    class FailingClient(OkClient):
+        def get(self, url, params=None):
+            raise RuntimeError("upstream timeout")
+
+    client = TestClient(app)
+    radar_mod._CACHE.clear()
+    monkeypatch.setattr(radar_mod.settings, "serpapi_api_key", "serp_test_key")
+    monkeypatch.setattr(radar_mod.httpx, "Client", OkClient)
+
+    ok = client.get("/api/radar/hotel-prices?city=goa&check_in_date=2026-12-18&check_out_date=2026-12-20")
+    assert ok.status_code == 200
+    assert ok.json()["hotels"][0]["price_per_night_inr"] == 14500
+
+    radar_mod._CACHE.clear()
+    monkeypatch.setattr(radar_mod.httpx, "Client", FailingClient)
+    err = client.get("/api/radar/hotel-prices?city=goa&check_in_date=2026-12-18&check_out_date=2026-12-20")
+    assert err.status_code == 200
+    assert err.json()["source"] == "serpapi_error"
+    assert err.json()["hotels"] == []
+
+
+def test_trip_service_rbac_and_date_validation(monkeypatch):
+    from app.core.exceptions import NotFoundError
+    from app.schemas.trip import ConstraintAdd, MemberAdd, TripCreate
+    from app.services import trip_service
+    from app.repositories import trip_repo
+
+    with pytest.raises(DomainError):
+        trip_service.create_trip(
+            1,
+            TripCreate(title="Bad Dates Trip", start_date=date(2027, 1, 10), end_date=date(2027, 1, 5)),
+        )
+
+    fake_detail = {
+        "trip": {"trip_id": 1, "organizer_id": 1},
+        "members": [{"user_id": 1}, {"user_id": 2}, {"user_id": 3}],
+    }
+    monkeypatch.setattr(trip_repo, "get_trip_detail", lambda _tid: fake_detail)
+    monkeypatch.setattr(trip_repo, "is_trip_member", lambda _tid, uid: int(uid) in (1, 2, 3))
+
+    # Outsider (user 99) cannot add members or constraints
+    with pytest.raises((DomainError, NotFoundError)):
+        trip_service.add_member(
+            1,
+            MemberAdd(user_id=4, role="MEMBER", budget_ceiling=10000, joining_city="Delhi"),
+            actor_user_id=99,
+        )
+    with pytest.raises((DomainError, NotFoundError)):
+        trip_service.add_constraint(
+            1,
+            ConstraintAdd(user_id=99, kind="BUDGET", value={"max_inr": 9000}),
+            actor_user_id=99,
+        )
+
+    # Member (user 2) cannot remove another member (user 3); organizer cannot be removed
+    with pytest.raises(DomainError):
+        trip_service.remove_member(1, 3, actor_user_id=2)
+    with pytest.raises(DomainError):
+        trip_service.remove_member(1, 1, actor_user_id=1)
+
+
+def test_expense_fractional_three_way_split_sums_to_zero(monkeypatch):
+    from app.schemas.expense import ExpenseCreate
+    from app.services import expense_service
+    from app.repositories import expense_repo
+
+    captured = {}
+    monkeypatch.setattr(expense_repo, "list_trip_member_ids", lambda _tid: [1, 2, 3])
+
+    def fake_create(**kwargs):
+        captured.update(kwargs)
+        return {"expense_id": 10, "ledger_map": kwargs["ledger_map"]}
+
+    monkeypatch.setattr(expense_repo, "create_expense_with_ledger", fake_create)
+
+    expense_service.record_expense(
+        ExpenseCreate(trip_id=1, payer_id=1, description="Dinner", amount=100.0, rule="EQUAL")
+    )
+    ledger = captured["ledger_map"]
+    assert len(ledger) == 3
+    assert sum(ledger.values()) == Decimal("0.00")
+
+
+def test_clerk_sync_verifies_remote_email_match(monkeypatch):
+    from app.schemas.auth import ClerkSyncRequest
+    from app.services import auth_service
+    from app.repositories import user_repo
+
+    class FakeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                import httpx
+                raise httpx.HTTPStatusError("err", request=None, response=None)
+            return self
+
+        def json(self):
+            return self._payload
+
+    def make_client(status_code, emails, verified=True):
+        class _Client:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, url, headers=None):
+                if url == "/jwks":
+                    return FakeResp(200, {"keys": [{"kid": "kid_1"}]})
+                return FakeResp(
+                    status_code,
+                    {
+                        "email_addresses": [
+                            {"email_address": e, "verification": {"status": "verified" if verified else "unverified"}}
+                            for e in emails
+                        ]
+                    },
+                )
+
+        return _Client
+
+    monkeypatch.setattr(auth_service.settings, "clerk_secret_key", "sk_test_mock")
+    monkeypatch.setattr(auth_service.settings, "cors_origins", "http://localhost:5173")
+    monkeypatch.setattr(user_repo, "get_user_by_email", lambda e: {"user_id": 7, "email": e, "full_name": "Arya"})
+    monkeypatch.setattr(auth_service.jwt, "get_unverified_header", lambda _t: {"kid": "kid_1"})
+    monkeypatch.setattr(auth_service.jwt.PyJWK, "from_dict", classmethod(lambda cls, d: type("K", (), {"key": "k"})()))
+    monkeypatch.setattr(
+        auth_service.jwt,
+        "decode",
+        lambda token, key, **kw: {"sub": token, "azp": "http://localhost:5173"},
+    )
+
+    monkeypatch.setattr(auth_service.httpx, "Client", make_client(404, []))
+    with pytest.raises(UnauthorizedError):
+        auth_service.sync_clerk_user(ClerkSyncRequest(email="arya@yatra.local", clerk_id="user_bad"), session_token="user_bad")
+
+    monkeypatch.setattr(auth_service.httpx, "Client", make_client(200, ["other@yatra.local"]))
+    with pytest.raises(UnauthorizedError):
+        auth_service.sync_clerk_user(ClerkSyncRequest(email="arya@yatra.local", clerk_id="user_1"), session_token="user_1")
+
+    monkeypatch.setattr(auth_service.httpx, "Client", make_client(200, ["arya@yatra.local"], verified=True))
+    res = auth_service.sync_clerk_user(ClerkSyncRequest(email="arya@yatra.local", clerk_id="user_1"), session_token="user_1")
+    assert "access_token" in res and res["user"]["user_id"] == 7
+
+
+def test_mutation_routes_reject_unauthenticated_requests(monkeypatch):
+    monkeypatch.setattr(settings, "dev_auth_bypass", False)
+    client = TestClient(app)
+
+    protected_posts = [
+        ("/api/expenses", {"trip_id": 1, "payer_id": 1, "description": "Cab", "amount": 500}),
+        ("/api/itineraries", {"trip_id": 1, "summary": "Test"}),
+        ("/api/voting/proposals", {"trip_id": 1, "itinerary_id": 1}),
+        ("/api/saga/execute", {"itinerary_id": 1}),
+        ("/api/inventory/holds", {"slot_id": 1, "seats": 1}),
+    ]
+    for path, body in protected_posts:
+        r = client.post(path, json=body)
+        assert r.status_code == 401, f"{path} returned {r.status_code}"
+
+
+def test_ensure_chat_schema_bootstraps_empty_db_only_when_needed(monkeypatch):
+    import app.core.db as db_mod
+
+    executed: list[str] = []
+    state = {"has_base": False}
+
+    class FakeResult:
+        def __init__(self, row):
+            self._row = row
+
+        def fetchone(self):
+            return self._row
+
+    class FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql):
+            executed.append(sql)
+            if "to_regclass('public.app_user')" in sql:
+                return FakeResult({"tbl": "app_user" if state["has_base"] else None})
+            return FakeResult(None)
+
+        def commit(self):
+            return None
+
+    class FakePool:
+        def connection(self, timeout=2.0):
+            return FakeConn()
+
+    monkeypatch.setattr(db_mod, "pg_pool", FakePool())
+
+    # Empty database triggers schema.sql + seed.sql + migrations
+    db_mod.ensure_chat_schema()
+    assert any("CREATE TABLE app_user" in s for s in executed)
+    assert any("INSERT INTO app_user" in s or "SEED" in s.upper() for s in executed)
+    assert any("chat_conversation" in s for s in executed)
+
+    # Populated database skips schema.sql
+    executed.clear()
+    state["has_base"] = True
+    db_mod.ensure_chat_schema()
+    assert not any("CREATE TABLE app_user" in s for s in executed)
+    assert any("chat_conversation" in s for s in executed)
+
+
+def test_init_db_skips_mongo_when_url_blank(monkeypatch):
+    import app.core.db as db_mod
+
+    monkeypatch.setattr(db_mod, "ConnectionPool", lambda **kwargs: "fake-pool")
+    monkeypatch.setattr(db_mod, "ensure_chat_schema", lambda: None)
+    monkeypatch.setattr(db_mod.settings, "mongo_url", "   ")
+
+    db_mod.init_db()
+    try:
+        assert db_mod.pg_pool == "fake-pool"
+        assert db_mod.mongo_client is None
+    finally:
+        db_mod.pg_pool = None
+        db_mod.mongo_client = None
+
+
+def test_radar_resolves_jaipur_and_unknown_city_via_geocoding(monkeypatch):
+    import app.routers.radar as radar_mod
+
+    radar_mod._CACHE.clear()
+    assert radar_mod._resolve_destination("jaipur")["name"] == "Jaipur"
+    assert radar_mod._resolve_destination("Agra Expedition")["name"] == "Agra"
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"results": [{"name": "Rishikesh", "latitude": 30.0869, "longitude": 78.2676}]}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, *args, **kwargs):
+            return FakeResp()
+
+    monkeypatch.setattr(radar_mod.httpx, "Client", FakeClient)
+    rishikesh = radar_mod._resolve_destination("Rishikesh")
+    assert rishikesh["name"] == "Rishikesh"
+    assert abs(rishikesh["lat"] - 30.0869) < 0.01
+
+
+def test_trips_grouped_overview_scopes_data_per_trip():
+    with TestClient(app) as client:
+        r_anon = client.get("/api/trips/grouped-overview")
+        assert r_anon.status_code == 401
+
+        from app.repositories import user_repo, trip_repo
+        from app.core.security import create_access_token
+
+        users = user_repo.list_users()
+        user_id = int(users[0]["user_id"])
+        tok = create_access_token(user_id, users[0]["email"], users[0]["full_name"])
+        expected_trips = trip_repo.list_trips(user_id)
+
+        r_auth = client.get(
+            "/api/trips/grouped-overview",
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        assert r_auth.status_code == 200
+        groups_auth = r_auth.json()
+        assert len(groups_auth) == len(expected_trips)
+        for g in groups_auth:
+            tid = int(g["trip_id"])
+            assert all(int(it["trip_id"]) == tid for it in g["itineraries"])
+            assert all(int(p["trip_id"]) == tid for p in g["payments"])
+            assert all(int(h["trip_id"]) == tid for h in g["holds"])

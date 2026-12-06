@@ -1,4 +1,5 @@
 import { getChatAuthToken } from './chatApi';
+import { wsUrl } from './client';
 
 /**
  * Reconnecting live event client for Yatra Chat, Presence, Typing, Receipts, and Notifications.
@@ -31,8 +32,7 @@ export class ChatRealtimeClient {
     }
 
     this.onStatusChange?.('connecting');
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${window.location.host}/api/chat/live`;
+    const url = wsUrl('/api/chat/live');
 
     const socket = new WebSocket(url, ['yatra.chat', `bearer.${token}`]);
     this.socket = socket;

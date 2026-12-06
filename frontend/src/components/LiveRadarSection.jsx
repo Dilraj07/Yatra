@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   Plane,
   Building,
@@ -7,38 +7,57 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { apiRequest } from '../api/client';
+import TripMap from './TripMap';
+import TripContextBar from './TripContextBar';
+import { CITY_CATALOG, formatTripWindow, getCityIata, inferTripContext } from '../utils/tripUtils';
 
-const PRESET_CITIES = [
-  { id: 'goa', name: 'Goa', iata: 'GOI' },
-  { id: 'agra', name: 'Agra', iata: 'AGR' },
-  { id: 'bengaluru', name: 'Bengaluru', iata: 'BLR' },
-  { id: 'delhi', name: 'Delhi', iata: 'DEL' },
-  { id: 'jaipur', name: 'Jaipur', iata: 'JAI' },
-];
+const PRESET_CITIES = CITY_CATALOG.slice(0, 7);
 
-export default function LiveRadarSection({ tripDetail, itineraries = [], currentUser, notify }) {
+export default function LiveRadarSection({
+  activeTripId,
+  tripDetail,
+  trips = [],
+  groupedOverview = [],
+  itineraries = [],
+  currentUser = null,
+  onSelectTrip,
+  notify,
+}) {
   const trip = tripDetail?.trip;
   const itinerary = itineraries[0];
   const travelLegs = (itinerary?.legs || []).filter((leg) => ['FLIGHT', 'HOTEL', 'TRANSFER'].includes(leg.kind));
-  const destination = travelLegs.find((leg) => leg.supplier_meta?.destination)?.supplier_meta.destination || '';
+  const legDestination = travelLegs.find((leg) => leg.supplier_meta?.destination)?.supplier_meta.destination || '';
   const joiningCity = tripDetail?.members?.find((member) => member.user_id === currentUser?.user_id)?.joining_city;
-  const [selectedCity, setSelectedCity] = useState(() => destination.trim().toLowerCase());
+  const tripCtx = useMemo(() => inferTripContext(tripDetail, itineraries), [tripDetail, itineraries]);
+
+  const [selectedCity, setSelectedCity] = useState(() => legDestination.trim().toLowerCase() || tripCtx.cityKey);
   const [customCity, setCustomCity] = useState('');
   const [loading, setLoading] = useState(false);
 
   const [flightsData, setFlightsData] = useState(null);
   const [hotelsData, setHotelsData] = useState(null);
   const [weatherData, setWeatherData] = useState(null);
-  const [fareOrigin, setFareOrigin] = useState(() => PRESET_CITIES.find((city) => city.id === joiningCity?.trim().toLowerCase())?.iata || '');
-  const [fareDate, setFareDate] = useState(() => travelLegs.find((leg) => leg.kind === 'FLIGHT')?.span_start?.slice(0, 10) || trip?.start_date || '');
+  const [fareOrigin, setFareOrigin] = useState(() => (joiningCity ? getCityIata(joiningCity) : tripCtx.originIata));
+  const [fareDate, setFareDate] = useState(() => travelLegs.find((leg) => leg.kind === 'FLIGHT')?.span_start?.slice(0, 10) || tripCtx.startDate);
   const [faresData, setFaresData] = useState(null);
   const [faresLoading, setFaresLoading] = useState(false);
-  const [hotelCheckIn, setHotelCheckIn] = useState(() => travelLegs.find((leg) => leg.kind === 'HOTEL')?.span_start?.slice(0, 10) || trip?.start_date || '');
-  const [hotelCheckOut, setHotelCheckOut] = useState(trip?.end_date || '');
+  const [hotelCheckIn, setHotelCheckIn] = useState(() => travelLegs.find((leg) => leg.kind === 'HOTEL')?.span_start?.slice(0, 10) || tripCtx.startDate);
+  const [hotelCheckOut, setHotelCheckOut] = useState(() => (trip?.end_date ? String(trip.end_date).slice(0, 10) : tripCtx.endDate));
   const [hotelPricesData, setHotelPricesData] = useState(null);
   const [hotelPricesLoading, setHotelPricesLoading] = useState(false);
 
   const feedRequest = useRef(0);
+
+  useEffect(() => {
+    setSelectedCity(legDestination.trim().toLowerCase() || tripCtx.cityKey);
+    setFareOrigin(joiningCity ? getCityIata(joiningCity) : tripCtx.originIata);
+    setFareDate(travelLegs.find((leg) => leg.kind === 'FLIGHT')?.span_start?.slice(0, 10) || tripCtx.startDate);
+    setHotelCheckIn(travelLegs.find((leg) => leg.kind === 'HOTEL')?.span_start?.slice(0, 10) || tripCtx.startDate);
+    setHotelCheckOut(trip?.end_date ? String(trip.end_date).slice(0, 10) : tripCtx.endDate);
+    setCustomCity('');
+    setFaresData(null);
+    setHotelPricesData(null);
+  }, [activeTripId, legDestination, joiningCity, tripCtx.cityKey, tripCtx.originIata, tripCtx.startDate, tripCtx.endDate, trip?.end_date]);
 
   const fetchLiveFeeds = useCallback(async (cityKey) => {
     const request = ++feedRequest.current;
@@ -86,12 +105,7 @@ export default function LiveRadarSection({ tripDetail, itineraries = [], current
 
   async function handleCheckFares(e) {
     if (e) e.preventDefault();
-    const destIata = PRESET_CITIES.find((city) => city.id === selectedCity)?.iata;
-    if (!destIata) {
-      notify?.('error', 'Choose a listed destination to check airfares.');
-      setFaresLoading(false);
-      return;
-    }
+    const destIata = getCityIata(selectedCity);
     setFaresLoading(true);
     try {
       const res = await apiRequest(
@@ -156,6 +170,50 @@ export default function LiveRadarSection({ tripDetail, itineraries = [], current
             {loading ? 'Refreshing...' : 'Refresh'}
           </button>
         </div>
+
+        <div className="mt-4">
+          <TripContextBar tripDetail={tripDetail} itineraries={itineraries} tripsCount={trips.length} />
+        </div>
+
+        {trips.length > 0 && (
+          <div className="mt-4 pt-4 border-t border-hairline">
+            <span className="caption-mono block text-black/50 mb-2">
+              YOUR TRIPS BY DESTINATION &amp; DATES (CLICK TO SWITCH RADAR)
+            </span>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {(groupedOverview.length > 0 ? groupedOverview : trips).map((t) => {
+                const ctx = inferTripContext(t, t.itineraries || []);
+                const isSelected = Number(t.trip_id) === Number(activeTripId);
+                return (
+                  <button
+                    key={t.trip_id}
+                    type="button"
+                    onClick={() => onSelectTrip?.(Number(t.trip_id))}
+                    className={`text-left rounded-xl p-3 border transition-all cursor-pointer ${
+                      isSelected
+                        ? 'bg-black text-white border-black shadow-xs'
+                        : 'bg-surface-soft text-black border-hairline hover:border-black/40'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-xs truncate">{t.title}</span>
+                      <span
+                        className={`text-[10px] font-mono px-2 py-0.5 rounded-pill shrink-0 ${
+                          isSelected ? 'bg-white/20 text-white' : 'bg-white border border-hairline text-black/70'
+                        }`}
+                      >
+                        {ctx.cityName} · {ctx.destIata}
+                      </span>
+                    </div>
+                    <div className={`text-[11px] font-mono mt-1 ${isSelected ? 'text-white/75' : 'text-black/55'}`}>
+                      {formatTripWindow(t.start_date, t.end_date)} · {t.status}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* City Selector & Weather Bar */}
@@ -220,6 +278,15 @@ export default function LiveRadarSection({ tripDetail, itineraries = [], current
           </div>
         )}
       </div>
+
+      {/* Free OpenStreetMap Interactive Radar */}
+      <TripMap
+        center={weatherData?.coordinates}
+        cityName={weatherData?.city || hotelsData?.city}
+        hotels={hotelsData?.hotels || []}
+        liveHotels={hotelPricesData?.hotels || []}
+        flights={flightsData?.flights || []}
+      />
 
       {/* Two-Column Grid: Flights & Stays */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

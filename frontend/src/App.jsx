@@ -83,7 +83,14 @@ function AppCore({ hasClerk = true, clerkState }) {
   const [allUsers, setAllUsers] = useState([]);
   const userId = user?.user_id;
   const [tripDirectory, setTripDirectory] = useState(null);
-  const [activeTripId, setActiveTripId] = useState(null);
+  const [activeTripId, setActiveTripId] = useState(() => {
+    try {
+      const saved = Number(localStorage.getItem('yatra_active_trip_id'));
+      return Number.isFinite(saved) && saved > 0 ? saved : null;
+    } catch {
+      return null;
+    }
+  });
   const [tripData, setTripData] = useState(null);
   const [tripLoadError, setTripLoadError] = useState('');
   const tripRequest = useRef(0);
@@ -92,8 +99,17 @@ function AppCore({ hasClerk = true, clerkState }) {
   const trips = tripDirectory && tripDirectory.userId === userId ? tripDirectory.trips : [];
   const selectedTrip = trips.find((trip) => trip.trip_id === activeTripId);
   const selectedData = selectedTrip && tripData?.userId === userId && tripData.tripId === activeTripId ? tripData : null;
-  const { tripDetail = null, itineraries = [], proposals = [], finances = null,
-    paymentSummary = null, sagas = [], slots = [], holds = [] } = selectedData || {};
+  const {
+    tripDetail = null,
+    itineraries = [],
+    proposals = [],
+    finances = null,
+    paymentSummary = null,
+    sagas = [],
+    slots = [],
+    holds = [],
+    groupedOverview = [],
+  } = selectedData || {};
   const [notifications, setNotifications] = useState([]);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
   const [chatNavTarget, setChatNavTarget] = useState(null);
@@ -165,20 +181,20 @@ function AppCore({ hasClerk = true, clerkState }) {
 
   const refreshAll = useCallback(async (targetTripId) => {
     if (!userId || tripSelection.current.userId !== userId) return;
-    const requestedTripId = tripSelection.current.activeTripId;
+    const requestedTripId = targetTripId ?? tripSelection.current.activeTripId;
     const request = ++tripRequest.current;
     setTripLoadError('');
     try {
       const tripsData = await apiRequest('/api/trips');
       if (request !== tripRequest.current) return;
       setTripDirectory({ userId, trips: tripsData });
-      const preferred = requestedTripId || Number(targetTripId);
-      const selected = tripsData.find((trip) => trip.trip_id === preferred) || tripsData[0];
+      const preferred = requestedTripId ? Number(requestedTripId) : null;
+      const selected = tripsData.find((trip) => Number(trip.trip_id) === preferred) || tripsData[0];
       const tripId = selected?.trip_id || null;
-      if (tripId !== requestedTripId) setActiveTripId(tripId);
+      if (tripId !== tripSelection.current.activeTripId) setActiveTripId(tripId);
       if (!tripId) return;
 
-      const [detail, plans, votes, expenses, payments, bookings, ticketSlots, reservations] = await Promise.all([
+      const [detail, plans, votes, expenses, payments, bookings, ticketSlots, reservations, overview] = await Promise.all([
         apiRequest(`/api/trips/${tripId}`),
         apiRequest(`/api/itineraries/trip/${tripId}`),
         apiRequest(`/api/voting/trip/${tripId}`),
@@ -187,17 +203,36 @@ function AppCore({ hasClerk = true, clerkState }) {
         apiRequest(`/api/saga/trip/${tripId}`),
         apiRequest(`/api/inventory/trip/${tripId}/slots`),
         apiRequest(`/api/inventory/holds?trip_id=${tripId}`),
+        apiRequest('/api/trips/grouped-overview').catch(() => []),
       ]);
       if (request !== tripRequest.current) return;
-      setTripData({ userId, tripId, tripDetail: detail, itineraries: plans, proposals: votes,
-        finances: expenses, paymentSummary: payments, sagas: bookings, slots: ticketSlots, holds: reservations });
+      setTripData({
+        userId,
+        tripId,
+        tripDetail: detail,
+        itineraries: plans,
+        proposals: votes,
+        finances: expenses,
+        paymentSummary: payments,
+        sagas: bookings,
+        slots: ticketSlots,
+        holds: reservations,
+        groupedOverview: Array.isArray(overview) ? overview : [],
+      });
     } catch (err) {
       if (request === tripRequest.current) setTripLoadError(err.message);
     }
   }, [userId]);
 
   useEffect(() => {
-    refreshAll();
+    if (activeTripId) {
+      try {
+        localStorage.setItem('yatra_active_trip_id', String(activeTripId));
+      } catch {
+        // ignore storage failures
+      }
+    }
+    refreshAll(activeTripId);
     return () => { tripRequest.current += 1; };
   }, [activeTripId, refreshAll]);
 
@@ -448,8 +483,11 @@ function AppCore({ hasClerk = true, clerkState }) {
             <PlannerSection
               activeTripId={activeTripId}
               tripDetail={tripDetail}
+              trips={trips}
+              groupedOverview={groupedOverview}
               itineraries={itineraries}
               slots={slots}
+              onSelectTrip={setActiveTripId}
               onRefresh={refreshAll}
               notify={notify}
             />
@@ -458,19 +496,27 @@ function AppCore({ hasClerk = true, clerkState }) {
             <LiveRadarSection
               activeTripId={activeTripId}
               tripDetail={tripDetail}
+              trips={trips}
+              groupedOverview={groupedOverview}
               itineraries={itineraries}
               currentUser={user}
+              onSelectTrip={setActiveTripId}
               onRefresh={refreshAll}
               notify={notify}
             />
           )}
           {selectedData && activeTab === 'tickets' && (
             <OperatorSection
+              activeTripId={activeTripId}
+              tripDetail={tripDetail}
+              trips={trips}
+              itineraries={itineraries}
+              groupedOverview={groupedOverview}
               slots={slots}
               holds={holds}
-              activeTripId={activeTripId}
               memberCount={tripDetail?.members?.length || 1}
               onOpenBookings={() => setActiveTab('payments')}
+              onSelectTrip={setActiveTripId}
               onRefresh={refreshAll}
               notify={notify}
             />
@@ -479,7 +525,10 @@ function AppCore({ hasClerk = true, clerkState }) {
             <ExpensesSection
               activeTripId={activeTripId}
               tripDetail={tripDetail}
+              trips={trips}
+              groupedOverview={groupedOverview}
               finances={finances}
+              onSelectTrip={setActiveTripId}
               onRefresh={refreshAll}
               notify={notify}
             />
@@ -488,9 +537,12 @@ function AppCore({ hasClerk = true, clerkState }) {
             <VotingSection
               activeTripId={activeTripId}
               tripDetail={tripDetail}
+              trips={trips}
+              groupedOverview={groupedOverview}
               proposals={proposals}
               itineraries={itineraries}
               currentUser={user}
+              onSelectTrip={setActiveTripId}
               onRefresh={refreshAll}
               notify={notify}
             />
@@ -498,10 +550,14 @@ function AppCore({ hasClerk = true, clerkState }) {
           {selectedData && activeTab === 'payments' && (
             <SagaSection
               activeTripId={activeTripId}
+              tripDetail={tripDetail}
+              trips={trips}
+              groupedOverview={groupedOverview}
               itineraries={itineraries}
               sagas={sagas}
               paymentSummary={paymentSummary}
               currentUser={user}
+              onSelectTrip={setActiveTripId}
               onRefresh={refreshAll}
               notify={notify}
             />

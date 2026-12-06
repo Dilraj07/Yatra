@@ -1,17 +1,27 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Check, Vote, X } from 'lucide-react';
 import { apiRequest } from '../api/client';
+import TripContextBar from './TripContextBar';
+import { formatTripWindow } from '../utils/tripUtils';
 
 export default function VotingSection({
   activeTripId,
   tripDetail,
+  trips = [],
+  groupedOverview = [],
   proposals = [],
   itineraries = [],
   currentUser,
+  onSelectTrip,
   onRefresh,
   notify,
 }) {
+  const [viewMode, setViewMode] = useState('active');
   const [voterOverride, setVoterOverride] = useState('');
+
+  useEffect(() => {
+    setVoterOverride('');
+  }, [activeTripId]);
 
   async function handleVote(proposalId, choice) {
     try {
@@ -63,6 +73,51 @@ export default function VotingSection({
         )}
       </div>
 
+      <TripContextBar
+        tripDetail={tripDetail}
+        itineraries={itineraries}
+        tripsCount={trips.length}
+        viewMode={viewMode}
+        onViewModeChange={setViewMode}
+      />
+
+      {viewMode === 'grouped' ? (
+        <div className="space-y-4">
+          {(groupedOverview.length > 0 ? groupedOverview : trips).map((g) => {
+            const gProps = g.proposals || [];
+            return (
+              <div key={g.trip_id} className="editorial-card space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-hairline-soft">
+                  <div>
+                    <span className="font-bold text-sm">{g.title}</span>
+                    <span className="text-xs font-mono text-ink/55 ml-2">{formatTripWindow(g.start_date, g.end_date)}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectTrip?.(Number(g.trip_id));
+                      setViewMode('active');
+                    }}
+                    className="btn-secondary text-xs py-1 px-3 cursor-pointer"
+                  >
+                    Open Trip Votes
+                  </button>
+                </div>
+                {gProps.length === 0 ? (
+                  <p className="text-xs text-ink/55">No approval proposals for this trip yet.</p>
+                ) : (
+                  gProps.map((p) => (
+                    <div key={p.proposal_id} className="rounded-md bg-surface-soft px-3.5 py-2 flex justify-between items-center text-xs">
+                      <span>Plan v{p.itinerary_version}: {p.itinerary_summary}</span>
+                      <span className="font-mono font-bold">{p.approve_count} approve · {p.reject_count} reject ({p.itinerary_status})</span>
+                    </div>
+                  ))
+                )}
+              </div>
+            );
+          })}
+        </div>
+      ) : (
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         {proposals.map((prop) => (
           <div key={prop.proposal_id} className="editorial-card space-y-4">
@@ -130,6 +185,7 @@ export default function VotingSection({
           </div>
         )}
       </div>
+      )}
     </div>
   );
 }

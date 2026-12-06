@@ -1,3 +1,5 @@
+import { apiUrl } from './client';
+
 /**
  * Yatra Payment Gateway Service
  * 
@@ -30,7 +32,7 @@ async function computeHmacSha256(secret, message) {
 async function paymentApiRequest(path, body) {
   const token = localStorage.getItem('yatra_token');
   if (!token || token === 'demo_token') throw new Error('Sign in to start checkout.');
-  const res = await fetch(path, {
+  const res = await fetch(apiUrl(path), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
