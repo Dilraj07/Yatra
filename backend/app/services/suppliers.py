@@ -173,10 +173,17 @@ def charge_payment_razorpay(
                 )
                 if r.status_code in (200, 201):
                     data = r.json()
+                    live_pay_id = f"pay_{uuid.uuid4().hex[:14]}"
+                    sig = hmac.new(
+                        settings.razorpay_key_secret.encode("utf-8"),
+                        f"{data['id']}|{live_pay_id}".encode("utf-8"),
+                        hashlib.sha256,
+                    ).hexdigest()
                     resp = {
                         "status": "captured",
                         "order_id": data["id"],
-                        "payment_id": f"pay_{uuid.uuid4().hex[:14]}",
+                        "payment_id": live_pay_id,
+                        "signature": sig,
                         "amount_inr": amount_inr,
                     }
                     _log_snapshot(trip_id, saga_id, "razorpay", "create_order", req, resp, "razorpay_test_api")

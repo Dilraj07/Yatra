@@ -9,7 +9,13 @@ import {
 import { apiRequest } from '../api/client';
 import TripMap from './TripMap';
 import TripContextBar from './TripContextBar';
-import { CITY_CATALOG, formatTripWindow, getCityIata, inferTripContext } from '../utils/tripUtils';
+import {
+  CITY_CATALOG,
+  filterFlightsForTrip,
+  formatTripWindow,
+  getCityIata,
+  inferTripContext,
+} from '../utils/tripUtils';
 
 const PRESET_CITIES = CITY_CATALOG.slice(0, 7);
 
@@ -24,11 +30,17 @@ export default function LiveRadarSection({
   notify,
 }) {
   const trip = tripDetail?.trip;
-  const itinerary = itineraries[0];
-  const travelLegs = (itinerary?.legs || []).filter((leg) => ['FLIGHT', 'HOTEL', 'TRANSFER'].includes(leg.kind));
+  const tripCtx = useMemo(() => inferTripContext(tripDetail, itineraries), [tripDetail, itineraries]);
+  const itinerary = tripCtx.primaryItinerary;
+  const travelLegs = useMemo(
+    () => (itinerary?.legs || []).filter((leg) => ['FLIGHT', 'HOTEL', 'TRANSFER'].includes(leg.kind)),
+    [itinerary]
+  );
+  const flightLegs = useMemo(() => travelLegs.filter((leg) => leg.kind === 'FLIGHT'), [travelLegs]);
+  const firstFlightLegDate = flightLegs[0]?.span_start?.slice(0, 10) || '';
+  const firstHotelLegDate = travelLegs.find((leg) => leg.kind === 'HOTEL')?.span_start?.slice(0, 10) || '';
   const legDestination = travelLegs.find((leg) => leg.supplier_meta?.destination)?.supplier_meta.destination || '';
   const joiningCity = tripDetail?.members?.find((member) => member.user_id === currentUser?.user_id)?.joining_city;
-  const tripCtx = useMemo(() => inferTripContext(tripDetail, itineraries), [tripDetail, itineraries]);
 
   const [selectedCity, setSelectedCity] = useState(() => legDestination.trim().toLowerCase() || tripCtx.cityKey);
   const [customCity, setCustomCity] = useState('');
@@ -38,26 +50,88 @@ export default function LiveRadarSection({
   const [hotelsData, setHotelsData] = useState(null);
   const [weatherData, setWeatherData] = useState(null);
   const [fareOrigin, setFareOrigin] = useState(() => (joiningCity ? getCityIata(joiningCity) : tripCtx.originIata));
-  const [fareDate, setFareDate] = useState(() => travelLegs.find((leg) => leg.kind === 'FLIGHT')?.span_start?.slice(0, 10) || tripCtx.startDate);
+  const [fareDate, setFareDate] = useState(() => firstFlightLegDate || tripCtx.startDate);
   const [faresData, setFaresData] = useState(null);
   const [faresLoading, setFaresLoading] = useState(false);
-  const [hotelCheckIn, setHotelCheckIn] = useState(() => travelLegs.find((leg) => leg.kind === 'HOTEL')?.span_start?.slice(0, 10) || tripCtx.startDate);
+  const [showAllOverheadFlights, setShowAllOverheadFlights] = useState(false);
+  const [hotelCheckIn, setHotelCheckIn] = useState(() => firstHotelLegDate || tripCtx.startDate);
   const [hotelCheckOut, setHotelCheckOut] = useState(() => (trip?.end_date ? String(trip.end_date).slice(0, 10) : tripCtx.endDate));
   const [hotelPricesData, setHotelPricesData] = useState(null);
   const [hotelPricesLoading, setHotelPricesLoading] = useState(false);
 
   const feedRequest = useRef(0);
+  const fareRequest = useRef(0);
 
   useEffect(() => {
     setSelectedCity(legDestination.trim().toLowerCase() || tripCtx.cityKey);
     setFareOrigin(joiningCity ? getCityIata(joiningCity) : tripCtx.originIata);
-    setFareDate(travelLegs.find((leg) => leg.kind === 'FLIGHT')?.span_start?.slice(0, 10) || tripCtx.startDate);
-    setHotelCheckIn(travelLegs.find((leg) => leg.kind === 'HOTEL')?.span_start?.slice(0, 10) || tripCtx.startDate);
+    setFareDate(firstFlightLegDate || tripCtx.startDate);
+    setHotelCheckIn(firstHotelLegDate || tripCtx.startDate);
     setHotelCheckOut(trip?.end_date ? String(trip.end_date).slice(0, 10) : tripCtx.endDate);
     setCustomCity('');
     setFaresData(null);
     setHotelPricesData(null);
-  }, [activeTripId, legDestination, joiningCity, tripCtx.cityKey, tripCtx.originIata, tripCtx.startDate, tripCtx.endDate, trip?.end_date]);
+    setShowAllOverheadFlights(false);
+  }, [activeTripId, legDestination, joiningCity, firstFlightLegDate, firstHotelLegDate, tripCtx.cityKey, tripCtx.originIata, tripCtx.startDate, tripCtx.endDate, trip?.end_date]);
+
+  const destIata = getCityIata(selectedCity);
+
+  const fetchRouteFares = useCallback(async (originCode, destCode, outboundDate) => {
+    if (!originCode || !destCode || !outboundDate || originCode === destCode) {
+      setFaresData(null);
+      return;
+    }
+    const request = ++fareRequest.current;
+    setFaresLoading(true);
+    try {
+      const res = await apiRequest(
+        `/api/radar/flight-prices?origin=${encodeURIComponent(originCode)}&destination=${encodeURIComponent(destCode)}&outbound_date=${encodeURIComponent(outboundDate)}`
+      );
+      if (request === fareRequest.current) setFaresData(res);
+    } catch (err) {
+      if (request === fareRequest.current && notify) {
+        notify('error', `Could not fetch INR fares: ${err.message}`);
+      }
+    } finally {
+      if (request === fareRequest.current) setFaresLoading(false);
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    if (selectedCity && fareOrigin && fareDate && fareOrigin !== destIata) {
+      fetchRouteFares(fareOrigin, destIata, fareDate);
+    } else {
+      setFaresData(null);
+    }
+  }, [selectedCity, destIata, fareOrigin, fareDate, fetchRouteFares]);
+
+  const displayedFlights = useMemo(
+    () =>
+      filterFlightsForTrip(flightsData?.flights || [], {
+        tripFlightLegs: flightLegs,
+        fareFlights: faresData?.flights || [],
+        showAll: showAllOverheadFlights,
+      }),
+    [flightsData, flightLegs, faresData, showAllOverheadFlights]
+  );
+
+  const originOptions = useMemo(() => {
+    const base = [
+      { code: 'DEL', label: 'DEL (Delhi)' },
+      { code: 'BOM', label: 'BOM (Mumbai)' },
+      { code: 'BLR', label: 'BLR (Bengaluru)' },
+      { code: 'HYD', label: 'HYD (Hyderabad)' },
+      { code: 'MAA', label: 'MAA (Chennai)' },
+    ];
+    const seen = new Set(base.map((o) => o.code));
+    for (const mo of tripCtx.memberOrigins || []) {
+      if (mo.iata && !seen.has(mo.iata)) {
+        seen.add(mo.iata);
+        base.unshift({ code: mo.iata, label: `${mo.iata} (${mo.city})` });
+      }
+    }
+    return base;
+  }, [tripCtx.memberOrigins]);
 
   const fetchLiveFeeds = useCallback(async (cityKey) => {
     const request = ++feedRequest.current;
@@ -105,18 +179,7 @@ export default function LiveRadarSection({
 
   async function handleCheckFares(e) {
     if (e) e.preventDefault();
-    const destIata = getCityIata(selectedCity);
-    setFaresLoading(true);
-    try {
-      const res = await apiRequest(
-        `/api/radar/flight-prices?origin=${encodeURIComponent(fareOrigin)}&destination=${encodeURIComponent(destIata)}&outbound_date=${encodeURIComponent(fareDate)}`
-      );
-      setFaresData(res);
-    } catch (err) {
-      if (notify) notify('error', `Could not fetch INR fares: ${err.message}`);
-    } finally {
-      setFaresLoading(false);
-    }
+    await fetchRouteFares(fareOrigin, destIata, fareDate);
   }
 
   async function handleCheckHotelPrices(e) {
@@ -285,22 +348,61 @@ export default function LiveRadarSection({
         cityName={weatherData?.city || hotelsData?.city}
         hotels={hotelsData?.hotels || []}
         liveHotels={hotelPricesData?.hotels || []}
-        flights={flightsData?.flights || []}
+        flights={displayedFlights}
       />
 
       {/* Two-Column Grid: Flights & Stays */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Column 1: Flights */}
         <div className="bg-white border border-hairline rounded-2xl p-6 shadow-xs space-y-4">
-          <div className="flex items-center justify-between pb-3 border-b border-hairline">
-            <div className="flex items-center gap-2">
-              <Plane className="w-4 h-4 text-black" />
-              <span className="caption-mono font-bold text-black">FLIGHTS</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-hairline">
+            <div className="flex items-center gap-2 min-w-0">
+              <Plane className="w-4 h-4 text-black shrink-0" />
+              <span className="caption-mono font-bold text-black truncate">
+                {fareOrigin && fareOrigin !== destIata
+                  ? `TRIP FLIGHTS (${fareOrigin} -> ${destIata})`
+                  : `TRIP FLIGHTS (${destIata})`}
+              </span>
             </div>
-            <span className="text-xs font-mono text-black/60 bg-surface-soft px-2.5 py-0.5 rounded-pill border border-hairline">
-              {flightsData?.flights?.length || 0} found
-            </span>
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs font-mono text-black/60 bg-surface-soft px-2.5 py-0.5 rounded-pill border border-hairline">
+                {showAllOverheadFlights
+                  ? `${displayedFlights.length} overhead`
+                  : `${displayedFlights.length} matched`}
+              </span>
+              {(flightsData?.flights?.length || 0) > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllOverheadFlights((v) => !v)}
+                  className="text-[11px] font-mono px-2.5 py-0.5 rounded-pill border border-hairline bg-white hover:bg-surface-soft text-black/70 cursor-pointer"
+                >
+                  {showAllOverheadFlights
+                    ? 'Trip Only'
+                    : `All Sky (${flightsData.flights.length})`}
+                </button>
+              )}
+            </div>
           </div>
+
+          {tripCtx.memberOrigins?.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[10px] font-mono uppercase text-black/50 mr-1">Member routes:</span>
+              {tripCtx.memberOrigins.map((mo) => (
+                <button
+                  key={`${mo.userId}-${mo.iata}`}
+                  type="button"
+                  onClick={() => setFareOrigin(mo.iata)}
+                  className={`text-[11px] font-mono px-2.5 py-1 rounded-pill border transition-colors cursor-pointer ${
+                    fareOrigin === mo.iata
+                      ? 'bg-black text-white border-black'
+                      : 'bg-surface-soft text-black/75 border-hairline hover:border-black/40'
+                  }`}
+                >
+                  {mo.iata} · {mo.fullName.split(' ')[0]}
+                </button>
+              ))}
+            </div>
+          )}
 
           <form onSubmit={handleCheckFares} className="rounded-xl bg-surface-soft p-3 border border-hairline flex flex-wrap items-center gap-2">
             <select
@@ -311,11 +413,9 @@ export default function LiveRadarSection({
               required
             >
               <option value="">Origin airport</option>
-              <option value="DEL">DEL (Delhi)</option>
-              <option value="BOM">BOM (Mumbai)</option>
-              <option value="BLR">BLR (Bengaluru)</option>
-              <option value="HYD">HYD (Hyderabad)</option>
-              <option value="MAA">MAA (Chennai)</option>
+              {originOptions.map((o) => (
+                <option key={o.code} value={o.code}>{o.label}</option>
+              ))}
             </select>
             <input
               type="date"
@@ -331,6 +431,22 @@ export default function LiveRadarSection({
               {faresLoading ? 'Checking...' : 'Check INR Fares'}
             </button>
           </form>
+
+          {flightLegs.length > 0 && (
+            <div className="rounded-xl border border-hairline bg-block-lime/35 p-3 space-y-1.5">
+              <span className="text-[10px] font-mono uppercase tracking-wider text-black/60 block">
+                Itinerary Flight Legs ({flightLegs.length})
+              </span>
+              {flightLegs.map((leg) => (
+                <div key={leg.leg_id} className="flex items-center justify-between text-xs py-1 border-t border-hairline/70 first:border-t-0">
+                  <span className="font-semibold text-black truncate pr-2">{leg.title}</span>
+                  <span className="font-mono text-black shrink-0">
+                    ₹{Number(leg.est_cost_inr || 0).toLocaleString('en-IN')}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
 
           {faresData && (
             <div className="rounded-xl border border-hairline bg-white p-3 space-y-2">
@@ -361,7 +477,7 @@ export default function LiveRadarSection({
           )}
 
           <div className="space-y-3 max-h-[520px] overflow-y-auto pr-1">
-            {(flightsData?.flights || []).map((flight, idx) => (
+            {displayedFlights.map((flight, idx) => (
               <div
                 key={flight.icao24 + idx}
                 className="rounded-xl bg-surface-soft p-3.5 space-y-2.5 border border-hairline shadow-2xs hover:border-black/30 transition-colors"
@@ -398,9 +514,26 @@ export default function LiveRadarSection({
               </div>
             ))}
 
-            {(!flightsData?.flights || flightsData.flights.length === 0) && (
-              <div className="p-8 text-center text-xs text-black/50 font-mono">
-                {loading ? 'Loading aircraft?' : flightsData?.available ? 'No aircraft reported in this area.' : 'Aircraft telemetry is unavailable.'}
+            {displayedFlights.length === 0 && (
+              <div className="p-8 text-center text-xs text-black/50 font-mono space-y-2">
+                <div>
+                  {loading
+                    ? 'Loading trip flights...'
+                    : !showAllOverheadFlights && (flightsData?.flights?.length || 0) > 0
+                    ? `No live radar aircraft matched this trip's airlines (${flightsData.flights.length} unrelated overhead nearby).`
+                    : flightsData?.available
+                    ? 'No aircraft reported in this area.'
+                    : 'Aircraft telemetry is unavailable.'}
+                </div>
+                {!showAllOverheadFlights && (flightsData?.flights?.length || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllOverheadFlights(true)}
+                    className="btn-secondary text-[11px] py-1 px-3"
+                  >
+                    View all {flightsData.flights.length} overhead aircraft
+                  </button>
+                )}
               </div>
             )}
           </div>

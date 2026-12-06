@@ -110,7 +110,10 @@ def test_trip_tabs_and_ticket_holds_are_scoped_by_membership():
         _cleanup(trips, [], slots)
 
 
-def test_goal3_payment_lifecycle_hmac_saga_and_settlement():
+def test_goal3_payment_lifecycle_hmac_saga_and_settlement(monkeypatch):
+    monkeypatch.setattr(settings, "razorpay_key_id", "")
+    monkeypatch.setattr(settings, "razorpay_key_secret", "")
+    monkeypatch.setattr(settings, "allow_sandbox_fallback", True)
     created_trips: list[int] = []
     created_convs: list[int] = []
     created_slots: list[int] = []

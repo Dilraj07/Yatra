@@ -44,12 +44,6 @@ DESTINATIONS = {
         "name": "Jaipur",
         "lat": 26.9124,
         "lon": 75.7873,
-        "bbox": (26.4, 75.2, 27.4, 76.4),
-    },
-    "jaipur": {
-        "name": "Jaipur",
-        "lat": 26.9124,
-        "lon": 75.7873,
         "bbox": (26.5, 75.3, 27.3, 76.2),
         "typical_hotels": [
             {"name": "Rambagh Palace", "locality": "Bhawani Singh Rd, Jaipur", "stars": 5, "est_cost_inr": 26000, "lat": 26.8982, "lon": 75.8082},
