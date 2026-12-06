@@ -1,0 +1,88 @@
+name: Yatra Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v2.0.0)"
+        required: true
+        default: "v2.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: yatra
+          POSTGRES_PASSWORD: yatra_secret
+          POSTGRES_DB: yatra_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install & test backend
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql://yatra:yatra_secret@localhost:5432/yatra_db
+          MONGO_URL: ""
+        run: |
+          pip install -r requirements.txt
+          PGPASSWORD=yatra_secret psql -h localhost -U yatra -d yatra_db -f ../database/schema.sql
+          PGPASSWORD=yatra_secret psql -h localhost -U yatra -d yatra_db -f ../database/seed.sql
+          pytest -v
+      - name: Build frontend PWA bundle
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+      - name: Archive frontend PWA artifact
+        run: tar -czf yatra-frontend-pwa.tar.gz -C frontend dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yatra-frontend-pwa
+          path: yatra-frontend-pwa.tar.gz
+
+  publish-release:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: yatra-frontend-pwa
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" yatra-frontend-pwa.tar.gz --clobber
+          else
+            gh release create "$TAG" yatra-frontend-pwa.tar.gz --title "Yatra $TAG" --generate-notes
+          fi
+      - name: Trigger Render Deploy Hook (if configured)
+        if: ${{ secrets.RENDER_DEPLOY_HOOK_URL != '' }}
+        env:
+          HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: curl -fsS -X POST "$HOOK_URL"
