@@ -1,5 +1,5 @@
 import { getChatAuthToken } from './chatApi';
-import { wsUrl } from './client';
+import { notifyAuthExpired, wsUrl } from './client';
 
 /**
  * Reconnecting live event client for Yatra Chat, Presence, Typing, Receipts, and Notifications.
@@ -67,6 +67,9 @@ export class ChatRealtimeClient {
       }
       if (evt?.code === 4001) {
         this.onStatusChange?.('unauthenticated');
+        if (localStorage.getItem('yatra_token')) {
+          notifyAuthExpired('Your session expired. Please sign in again.');
+        }
         return;
       }
       this.onStatusChange?.('reconnecting');

@@ -1,4 +1,4 @@
-import { apiUrl } from './client';
+import { apiUrl, clearAuthSession, isValidJwtToken, notifyAuthExpired } from './client';
 
 /**
  * Real-time Chat, Group RBAC, Operational Task, and Notification API client.
@@ -7,7 +7,10 @@ import { apiUrl } from './client';
 
 export function getChatAuthToken() {
   const tok = localStorage.getItem('yatra_token');
-  if (!tok || tok === 'demo_token') return null;
+  if (!tok || tok === 'demo_token' || !isValidJwtToken(tok)) {
+    if (tok && tok !== 'demo_token') clearAuthSession();
+    return null;
+  }
   return tok;
 }
 
@@ -59,7 +62,11 @@ async function chatFetch(path, options = {}) {
   }
 
   if (!res.ok) {
-    const err = new Error(extractErrorMessage(data, `Request failed (${res.status})`));
+    const msg = extractErrorMessage(data, `Request failed (${res.status})`);
+    if (res.status === 401 && !path.startsWith('/api/auth/')) {
+      notifyAuthExpired(msg);
+    }
+    const err = new Error(msg);
     err.status = res.status;
     err.payload = data;
     throw err;

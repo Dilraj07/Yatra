@@ -3,11 +3,19 @@ import { X } from 'lucide-react';
 import { SignIn, useUser, useClerk } from '@clerk/react';
 import { apiRequest, setAuthSession } from '../api/client';
 
-function ClerkAuthTab({ clerkState, onClose, onSwitchDemo }) {
+function ClerkAuthTab({
+  onClose,
+  onSwitchDemo,
+  isYatraSynced = false,
+  syncStatus = 'idle',
+  syncError = '',
+  onRetrySync,
+}) {
   const { isSignedIn: clerkSignedIn, user: clerkUser } = useUser();
   const { signOut: clerkSignOut } = useClerk();
 
   if (clerkSignedIn && clerkUser) {
+    const isSyncing = syncStatus === 'syncing';
     return (
       <div className="p-5 rounded-xl border border-hairline bg-surface-soft text-center space-y-3">
         <div className="w-14 h-14 rounded-full mx-auto overflow-hidden border border-hairline shadow-2xs">
@@ -23,10 +31,41 @@ function ClerkAuthTab({ clerkState, onClose, onSwitchDemo }) {
           <h3 className="text-sm font-bold text-black">{clerkUser.fullName || clerkUser.username || 'Traveler'}</h3>
           <p className="text-xs text-black/60">{clerkUser.primaryEmailAddress?.emailAddress}</p>
         </div>
-        <div className="flex gap-2 pt-2">
-          <button onClick={onClose} className="btn-primary flex-1 text-xs py-2">
-            Continue to Workspace
-          </button>
+
+        {syncError && !isYatraSynced && (
+          <div className="text-left text-xs border border-rose-200 bg-rose-50 text-rose-800 rounded-lg p-3 space-y-2">
+            <p className="font-semibold">Could not open your Yatra workspace:</p>
+            <p>{syncError}</p>
+          </div>
+        )}
+
+        <div className="flex flex-wrap gap-2 pt-2">
+          {isYatraSynced ? (
+            <button onClick={onClose} className="btn-primary flex-1 text-xs py-2">
+              Continue to Workspace
+            </button>
+          ) : isSyncing ? (
+            <button type="button" disabled className="btn-primary flex-1 text-xs py-2 opacity-60 cursor-wait">
+              Connecting workspace...
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => onRetrySync?.()}
+                className="btn-primary flex-1 text-xs py-2"
+              >
+                Retry Connection
+              </button>
+              <button
+                type="button"
+                onClick={onSwitchDemo}
+                className="btn-secondary text-xs py-2 px-3"
+              >
+                Use Email / Quick
+              </button>
+            </>
+          )}
           <button
             onClick={async () => {
               await clerkSignOut();
@@ -41,40 +80,60 @@ function ClerkAuthTab({ clerkState, onClose, onSwitchDemo }) {
   }
 
   return (
-    <div className="clerk-container w-full flex justify-center">
-      <SignIn
-        routing="hash"
-        appearance={{
-          elements: {
-            rootBox: 'w-full',
-            cardBox: 'w-full shadow-none border-0 p-0 bg-transparent',
-            card: 'w-full shadow-none border-0 p-0 bg-transparent',
-            header: 'hidden',
-            headerTitle: 'hidden',
-            headerSubtitle: 'hidden',
-            socialButtonsBlockButton:
-              'border border-hairline rounded-lg text-xs font-semibold py-2.5 hover:bg-surface-soft transition-colors text-black shadow-none',
-            formButtonPrimary:
-              'btn-primary rounded-lg text-xs py-2.5 font-semibold transition-all shadow-none w-full',
-            formFieldInput: 'field-input text-xs py-2 w-full',
-            footer: 'bg-transparent border-0 pt-3 pb-6 px-0',
-            footerAction: 'text-xs text-black/60',
-            footerActionLink: 'text-sky-600 hover:text-sky-700 font-semibold text-xs',
-            footerPages: 'hidden',
-            dividerRow: 'my-3 text-black/40',
-            formFieldLabel: 'text-[11px] font-mono uppercase tracking-wider text-black/70 mb-1',
-          },
-          layout: {
-            logoPlacement: 'none',
-            showOptionalFields: false,
-          },
-        }}
-      />
+    <div className="space-y-3">
+      <div className="clerk-container w-full flex justify-center">
+        <SignIn
+          routing="hash"
+          appearance={{
+            elements: {
+              rootBox: 'w-full',
+              cardBox: 'w-full shadow-none border-0 p-0 bg-transparent',
+              card: 'w-full shadow-none border-0 p-0 bg-transparent',
+              header: 'hidden',
+              headerTitle: 'hidden',
+              headerSubtitle: 'hidden',
+              socialButtonsBlockButton:
+                'border border-hairline rounded-lg text-xs font-semibold py-2.5 hover:bg-surface-soft transition-colors text-black shadow-none',
+              formButtonPrimary:
+                'btn-primary rounded-lg text-xs py-2.5 font-semibold transition-all shadow-none w-full',
+              formFieldInput: 'field-input text-xs py-2 w-full',
+              footer: 'bg-transparent border-0 pt-3 pb-6 px-0',
+              footerAction: 'text-xs text-black/60',
+              footerActionLink: 'text-sky-600 hover:text-sky-700 font-semibold text-xs',
+              footerPages: 'hidden',
+              dividerRow: 'my-3 text-black/40',
+              formFieldLabel: 'text-[11px] font-mono uppercase tracking-wider text-black/70 mb-1',
+            },
+            layout: {
+              logoPlacement: 'none',
+              showOptionalFields: false,
+            },
+          }}
+        />
+      </div>
+      <div className="pt-2 border-t border-hairline text-center">
+        <button
+          type="button"
+          onClick={onSwitchDemo}
+          className="text-xs text-sky-700 hover:underline font-medium"
+        >
+          Or sign in with email / Quick Accounts
+        </button>
+      </div>
     </div>
   );
 }
 
-export default function AuthModal({ open, onClose, onAuthSuccess, hasClerk = true }) {
+export default function AuthModal({
+  open,
+  onClose,
+  onAuthSuccess,
+  hasClerk = true,
+  isYatraSynced = false,
+  clerkSyncStatus = 'idle',
+  clerkSyncError = '',
+  onRetryClerkSync,
+}) {
   const [activeTab, setActiveTab] = useState(hasClerk ? 'clerk' : 'demo'); // 'clerk' | 'demo'
 
   // Demo account states
@@ -98,7 +157,7 @@ export default function AuthModal({ open, onClose, onAuthSuccess, hasClerk = tru
         ? { email, password }
         : { email, password, full_name: fullName, home_city: homeCity };
       const res = await apiRequest(endpoint, { method: 'POST', body: JSON.stringify(body) });
-      setAuthSession(res.access_token, res.user);
+      setAuthSession(res.access_token, res.user, 'local');
       onAuthSuccess(res.user);
       onClose();
     } catch (err) {
@@ -116,7 +175,7 @@ export default function AuthModal({ open, onClose, onAuthSuccess, hasClerk = tru
         method: 'POST',
         body: JSON.stringify({ email: quickEmail, password: 'yatra123' }),
       });
-      setAuthSession(res.access_token, res.user);
+      setAuthSession(res.access_token, res.user, 'local');
       onAuthSuccess(res.user);
       onClose();
     } catch (err) {
@@ -173,7 +232,14 @@ export default function AuthModal({ open, onClose, onAuthSuccess, hasClerk = tru
         {/* TAB 1: Clerk Authentication */}
         {hasClerk && activeTab === 'clerk' && (
           <div className="space-y-4">
-            <ClerkAuthTab onClose={onClose} onSwitchDemo={() => setActiveTab('demo')} />
+            <ClerkAuthTab
+              onClose={onClose}
+              onSwitchDemo={() => setActiveTab('demo')}
+              isYatraSynced={isYatraSynced}
+              syncStatus={clerkSyncStatus}
+              syncError={clerkSyncError}
+              onRetrySync={onRetryClerkSync}
+            />
           </div>
         )}
 

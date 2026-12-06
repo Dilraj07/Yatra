@@ -23,18 +23,59 @@ export function wsUrl(path) {
   return `${proto}//${window.location.host}${path.startsWith('/') ? '' : '/'}${path}`;
 }
 
-export function getToken() {
-  return localStorage.getItem('yatra_token') || (DEMO_MODE ? 'demo_token' : '');
+export function isValidJwtToken(token) {
+  if (!token) return false;
+  if (token === 'demo_token') return DEMO_MODE;
+  const parts = String(token).split('.');
+  if (parts.length !== 3) return false;
+  try {
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const pad = '='.repeat((4 - (b64.length % 4)) % 4);
+    const payload = JSON.parse(atob(`${b64}${pad}`));
+    if (typeof payload?.exp === 'number' && payload.exp <= Math.floor(Date.now() / 1000)) {
+      return false;
+    }
+    return Boolean(payload?.sub || payload?.user_id);
+  } catch {
+    return false;
+  }
 }
 
-export function setAuthSession(token, user) {
+export function getAuthSource() {
+  try {
+    return localStorage.getItem('yatra_auth_source') || '';
+  } catch {
+    return '';
+  }
+}
+
+export function notifyAuthExpired(message = 'Your session expired. Please sign in again.') {
+  clearAuthSession();
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('yatra:auth-expired', { detail: { message } }));
+  }
+}
+
+export function getToken() {
+  const token = localStorage.getItem('yatra_token');
+  if (token) {
+    if (isValidJwtToken(token)) return token;
+    clearAuthSession();
+  }
+  return DEMO_MODE ? 'demo_token' : '';
+}
+
+export function setAuthSession(token, user, authSource = user?.clerk_id ? 'clerk' : 'local') {
   localStorage.setItem('yatra_token', token);
   localStorage.setItem('yatra_user', JSON.stringify(user));
+  localStorage.setItem('yatra_auth_source', authSource);
 }
 
 export function clearAuthSession() {
   localStorage.removeItem('yatra_token');
   localStorage.removeItem('yatra_user');
+  localStorage.removeItem('yatra_auth_source');
+  localStorage.removeItem('yatra_active_trip_id');
 }
 
 export async function clerkSync(clerkUser, sessionToken) {
@@ -51,14 +92,17 @@ export async function clerkSync(clerkUser, sessionToken) {
   });
   if (!res?.access_token || !res.user) throw new Error('Could not open your Yatra account.');
   const user = { ...res.user, clerk_id: clerkId };
-  setAuthSession(res.access_token, user);
+  setAuthSession(res.access_token, user, 'clerk');
   return user;
 }
 
 export function getStoredUser() {
   try {
     const token = localStorage.getItem('yatra_token');
-    if (!token || token === 'demo_token') return null;
+    if (!token || token === 'demo_token' || !isValidJwtToken(token)) {
+      if (token && token !== 'demo_token') clearAuthSession();
+      return null;
+    }
     const raw = localStorage.getItem('yatra_user');
     return raw ? JSON.parse(raw) : null;
   } catch {
@@ -417,11 +461,14 @@ export async function apiRequest(path, options = {}) {
           return MOCK_DATA[path] || MOCK_DATA[cleanPath];
         }
       }
-      const err = new Error(
+      const msg =
         typeof data?.detail === 'string'
           ? data.detail
-          : data?.detail?.message || `HTTP ${res.status}`
-      );
+          : data?.detail?.message || `HTTP ${res.status}`;
+      if (res.status === 401 && !path.startsWith('/api/auth/')) {
+        notifyAuthExpired(msg);
+      }
+      const err = new Error(msg);
       err.status = res.status;
       err.pgDetail = typeof data?.detail === 'object' ? data.detail : null;
       throw err;

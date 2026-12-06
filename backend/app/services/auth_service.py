@@ -46,14 +46,17 @@ def _verify_clerk_profile(token: str, clerk_id: str, email: str) -> None:
             jwks = client.get("/jwks").raise_for_status().json()
             key = next(key for key in jwks["keys"] if key["kid"] == key_id)
             claims = jwt.decode(token, jwt.PyJWK.from_dict(key).key, algorithms=["RS256"], options={
-                "require": ["sub", "sid", "exp", "nbf", "iat", "azp"],
+                "require": ["sub", "exp", "nbf", "iat"],
             })
             authorized_origins = set(settings.get_allowed_origins())
+            invite_base = settings.get_chat_invite_base_url()
+            if invite_base:
+                authorized_origins.add(invite_base)
             req_origin = _REQUEST_ORIGIN.get("").strip().rstrip("/")
             if req_origin:
                 authorized_origins.add(req_origin)
             azp = str(claims.get("azp") or "").rstrip("/")
-            if claims["sub"] != clerk_id or azp not in authorized_origins:
+            if claims.get("sub") != clerk_id or (azp and azp not in authorized_origins):
                 raise UnauthorizedError("Invalid Clerk user session.")
             profile = client.get(f"/users/{clerk_id}").raise_for_status().json()
     except (httpx.HTTPError, jwt.PyJWTError, KeyError, StopIteration, TypeError, ValueError) as exc:

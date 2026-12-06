@@ -96,6 +96,9 @@ function MessageAttachment({ attachment }) {
 
 export default function ChatWindow({
   conversation,
+  tripsCount = 0,
+  onOpenTrips,
+  onOpenNewGroup,
   members = [],
   messages = [],
   hasOlderMessages,
@@ -214,10 +217,36 @@ export default function ChatWindow({
         <div className="w-11 h-11 rounded-2xl bg-block-lime border border-hairline flex items-center justify-center mb-3">
           <MessageSquare className="w-5 h-5 text-black" />
         </div>
-        <h3 className="text-base font-bold text-black">Select a group to start discussing</h3>
+        <h3 className="text-base font-bold text-black">
+          {tripsCount === 0 ? 'Welcome to your Yatra workspace' : 'Select a group to start discussing'}
+        </h3>
         <p className="text-xs text-black/60 max-w-xs mt-1">
-          Pick a trip chat on the left or create a new group.
+          {tripsCount === 0
+            ? 'Create your first trip to unlock itineraries, radar, voting, and group bookings — or start a group chat.'
+            : 'Pick a trip chat on the left or create a new group.'}
         </p>
+        {tripsCount === 0 && (
+          <div className="flex flex-wrap items-center justify-center gap-2 mt-4">
+            {onOpenTrips && (
+              <button
+                type="button"
+                onClick={onOpenTrips}
+                className="btn-primary text-xs px-4 py-2"
+              >
+                Create Your First Trip
+              </button>
+            )}
+            {onOpenNewGroup && (
+              <button
+                type="button"
+                onClick={onOpenNewGroup}
+                className="btn-secondary text-xs px-4 py-2"
+              >
+                Start Group Chat
+              </button>
+            )}
+          </div>
+        )}
       </div>
     );
   }

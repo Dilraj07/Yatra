@@ -887,6 +887,9 @@ export default function TripChatHub({
         <div className={`${mobileShowChat ? 'flex' : 'hidden md:flex'} flex-1 min-w-0 h-full`}>
           <ChatWindow
             conversation={Number(convDetail?.conversation_id) === Number(activeConvId) ? convDetail : null}
+            tripsCount={trips.length}
+            onOpenTrips={() => onNavigateTab?.('trips')}
+            onOpenNewGroup={() => setShowNewModal(true)}
             members={members}
             messages={messages}
             hasOlderMessages={hasOlderMessages}

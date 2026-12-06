@@ -501,3 +501,88 @@ def test_chat_invite_base_url_uses_render_external_url_by_default(monkeypatch):
 
     monkeypatch.setattr(settings, "chat_invite_base_url", "https://custom.yatra.app/")
     assert settings.get_chat_invite_base_url() == "https://custom.yatra.app"
+
+
+def test_clerk_sync_handles_multihop_forwarded_headers_and_optional_azp(monkeypatch):
+    from app.services import auth_service
+    from app.repositories import user_repo
+
+    class FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            return self
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, headers=None):
+            if url == "/jwks":
+                return FakeResp({"keys": [{"kid": "kid_m"}]})
+            return FakeResp({
+                "email_addresses": [
+                    {"email_address": "arya@yatra.local", "verification": {"status": "verified"}}
+                ]
+            })
+
+    seen_require = []
+
+    def fake_decode(token, key, **kw):
+        seen_require.append(kw.get("options", {}).get("require"))
+        if token == "no-azp":
+            return {"sub": "user_m"}
+        if token == "bad-azp":
+            return {"sub": "user_m", "azp": "https://evil.example"}
+        return {"sub": "user_m", "azp": "https://yatra-yozh.onrender.com"}
+
+    monkeypatch.setattr(settings, "cors_origins", "http://localhost:5173")
+    monkeypatch.setattr(settings, "render_external_url", "")
+    monkeypatch.setattr(auth_service.settings, "clerk_secret_key", "sk_test_mock")
+    monkeypatch.setattr(auth_service.httpx, "Client", FakeClient)
+    monkeypatch.setattr(auth_service.jwt, "get_unverified_header", lambda _t: {"kid": "kid_m"})
+    monkeypatch.setattr(auth_service.jwt.PyJWK, "from_dict", classmethod(lambda cls, d: type("K", (), {"key": "k"})()))
+    monkeypatch.setattr(auth_service.jwt, "decode", fake_decode)
+    monkeypatch.setattr(user_repo, "get_user_by_email", lambda e: {"user_id": 2, "email": e, "full_name": "Arya"})
+
+    client = TestClient(app)
+
+    r_ok = client.post(
+        "/api/auth/clerk-sync",
+        headers={
+            "Authorization": "Bearer good-tok",
+            "X-Forwarded-Proto": "https, http",
+            "X-Forwarded-Host": "yatra-yozh.onrender.com, internal.proxy",
+        },
+        json={"email": "arya@yatra.local", "full_name": "Arya", "clerk_id": "user_m"},
+    )
+    assert r_ok.status_code == 200
+    assert seen_require[-1] == ["sub", "exp", "nbf", "iat"]
+
+    r_no_azp = client.post(
+        "/api/auth/clerk-sync",
+        headers={"Authorization": "Bearer no-azp"},
+        json={"email": "arya@yatra.local", "full_name": "Arya", "clerk_id": "user_m"},
+    )
+    assert r_no_azp.status_code == 200
+
+    r_bad_azp = client.post(
+        "/api/auth/clerk-sync",
+        headers={
+            "Authorization": "Bearer bad-azp",
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-Host": "yatra-yozh.onrender.com",
+        },
+        json={"email": "arya@yatra.local", "full_name": "Arya", "clerk_id": "user_m"},
+    )
+    assert r_bad_azp.status_code == 401

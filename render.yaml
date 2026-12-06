@@ -8,6 +8,10 @@ services:
     envVars:
       - key: DATABASE_URL
         sync: false
+      - key: CLERK_SECRET_KEY
+        sync: false
+      - key: VITE_CLERK_PUBLISHABLE_KEY
+        sync: false
       - key: MONGO_URL
         value: ""
       - key: JWT_SECRET

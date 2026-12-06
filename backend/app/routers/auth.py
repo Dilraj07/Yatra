@@ -24,8 +24,8 @@ def clerk_sync(
     request: Request,
     credentials: HTTPAuthorizationCredentials = Depends(HTTPBearer()),
 ):
-    proto = request.headers.get("x-forwarded-proto") or request.url.scheme
-    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "https").split(",")[0].strip()
+    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
     request_origin = f"{proto}://{host}".rstrip("/") if host else ""
     return auth_service.sync_clerk_user(
         payload,

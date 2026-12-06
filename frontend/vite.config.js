@@ -29,7 +29,7 @@ export default defineConfig({
         globPatterns: ['**/*.{js,css,html,svg,woff2}'],
         runtimeCaching: [
           {
-            urlPattern: /\/api\/(trips|itineraries|expenses|voting|radar)/i,
+            urlPattern: /\/api\/radar/i,
             handler: 'NetworkFirst',
             options: {
               cacheName: 'yatra-api-cache',

@@ -14,7 +14,7 @@ import {
   CreditCard,
 } from 'lucide-react';
 import { useAuth, useUser, useClerk, UserButton } from '@clerk/react';
-import { apiRequest, clearAuthSession, getStoredUser, clerkSync } from './api/client';
+import { apiRequest, clearAuthSession, getAuthSource, getStoredUser, clerkSync } from './api/client';
 import AuthModal from './components/AuthModal';
 import ConstraintBanner from './components/ConstraintBanner';
 import TripChatHub from './components/TripChatHub';
@@ -72,9 +72,17 @@ function YatraLogo({ size = 'md' }) {
 
 function AppCore({ hasClerk = true, clerkState }) {
   const [user, setUser] = useState(() => getStoredUser());
-  const [authOpen, setAuthOpen] = useState(false);
+  const [authOpen, setAuthOpen] = useState(() => {
+    try {
+      return /^#\/(?:sso-callback|factor-|verify)/.test(window.location.hash || '');
+    } catch {
+      return false;
+    }
+  });
   const [profileOpen, setProfileOpen] = useState(false);
   const [feedback, setFeedback] = useState(null);
+  const [clerkSyncStatus, setClerkSyncStatus] = useState('idle');
+  const [clerkSyncError, setClerkSyncError] = useState('');
   const [activeTab, setActiveTab] = useState('chat');
   const [isScrolled, setIsScrolled] = useState(false);
 
@@ -128,40 +136,98 @@ function AppCore({ hasClerk = true, clerkState }) {
   }, []);
 
   const clerkSyncInFlightRef = useRef(null);
+  const lastAttemptedClerkIdRef = useRef(null);
+
+  useEffect(() => {
+    const onAuthExpired = (evt) => {
+      clearAuthSession();
+      lastAttemptedClerkIdRef.current = null;
+      setUser(null);
+      setTripDirectory(null);
+      setTripData(null);
+      setTripLoadError('');
+      setActiveTripId(null);
+      setNotifications([]);
+      setUnreadNotifications(0);
+      setClerkSyncStatus('idle');
+      setClerkSyncError('');
+      setAuthOpen(true);
+      notify('error', evt?.detail?.message || 'Your session expired. Please sign in again.');
+    };
+    window.addEventListener('yatra:auth-expired', onAuthExpired);
+    return () => window.removeEventListener('yatra:auth-expired', onAuthExpired);
+  }, [notify]);
+
+  const syncClerkSession = useCallback(async ({ force = false } = {}) => {
+    if (!hasClerk || !clerkLoaded || !clerkSignedIn || !clerkUser || !getClerkToken) return;
+    if (clerkSyncInFlightRef.current === clerkUser.id) return;
+    if (!force && lastAttemptedClerkIdRef.current === clerkUser.id) return;
+
+    lastAttemptedClerkIdRef.current = clerkUser.id;
+    clerkSyncInFlightRef.current = clerkUser.id;
+    setClerkSyncStatus('syncing');
+    setClerkSyncError('');
+    try {
+      let token = await getClerkToken();
+      if (!token) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        token = await getClerkToken();
+      }
+      const synced = await clerkSync(clerkUser, token);
+      setUser({ ...synced, clerk_id: clerkUser.id });
+      setClerkSyncStatus('synced');
+      setClerkSyncError('');
+      setAuthOpen(false);
+      if (window.location.hash.startsWith('#/')) {
+        window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+      }
+      notify('success', `Signed in as ${synced.full_name} via Clerk`);
+    } catch (err) {
+      const msg = err?.message || 'Could not verify Clerk session with Yatra.';
+      setClerkSyncStatus('error');
+      setClerkSyncError(msg);
+      notify('error', msg);
+    } finally {
+      clerkSyncInFlightRef.current = null;
+    }
+  }, [hasClerk, clerkLoaded, clerkSignedIn, clerkUser, getClerkToken, notify]);
 
   // Synchronize authenticated Clerk session with Yatra local & backend profile
   useEffect(() => {
     if (!hasClerk || !clerkLoaded) return;
     if (!clerkSignedIn || !clerkUser) {
+      lastAttemptedClerkIdRef.current = null;
+      setClerkSyncStatus('idle');
+      setClerkSyncError('');
       if (user?.clerk_id) {
         clearAuthSession();
         setUser(null);
+        setTripDirectory(null);
+        setTripData(null);
         setNotifications([]);
         setUnreadNotifications(0);
       }
       return;
     }
-    const clerkEmail = clerkUser.primaryEmailAddress?.emailAddress || `${clerkUser.id}@clerk.local`;
+    // Preserve explicit local/Quick Account sign-in when chosen in this browser
     const hasChatToken = Boolean(getChatAuthToken());
+    if (user && hasChatToken && !user.clerk_id && getAuthSource() === 'local') {
+      return;
+    }
+    const clerkEmail = clerkUser.primaryEmailAddress?.emailAddress || `${clerkUser.id}@clerk.local`;
     const needsSync =
       !user ||
       !hasChatToken ||
       user.clerk_id !== clerkUser.id ||
       user.email !== clerkEmail;
 
-    if (!needsSync || clerkSyncInFlightRef.current === clerkUser.id) return;
-    clerkSyncInFlightRef.current = clerkUser.id;
-    getClerkToken().then((token) => clerkSync(clerkUser, token))
-      .then((synced) => {
-        setUser({ ...synced, clerk_id: clerkUser.id });
-        setAuthOpen(false);
-        notify('success', `Signed in as ${synced.full_name} via Clerk`);
-      })
-      .catch((err) => notify('error', err.message))
-      .finally(() => {
-        clerkSyncInFlightRef.current = null;
-      });
-  }, [hasClerk, clerkLoaded, clerkSignedIn, clerkUser, getClerkToken, user, notify]);
+    if (!needsSync) {
+      setClerkSyncStatus('synced');
+      setClerkSyncError('');
+      return;
+    }
+    syncClerkSession();
+  }, [hasClerk, clerkLoaded, clerkSignedIn, clerkUser, user, syncClerkSession]);
 
   const handleSignOut = async () => {
     if (clerkSignedIn && clerkSignOut) {
@@ -172,7 +238,14 @@ function AppCore({ hasClerk = true, clerkState }) {
       }
     }
     clearAuthSession();
+    lastAttemptedClerkIdRef.current = null;
     setUser(null);
+    setTripDirectory(null);
+    setTripData(null);
+    setTripLoadError('');
+    setActiveTripId(null);
+    setClerkSyncStatus('idle');
+    setClerkSyncError('');
     setNotifications([]);
     setUnreadNotifications(0);
     notify('success', 'Signed out successfully.');
@@ -191,8 +264,20 @@ function AppCore({ hasClerk = true, clerkState }) {
       const preferred = requestedTripId ? Number(requestedTripId) : null;
       const selected = tripsData.find((trip) => Number(trip.trip_id) === preferred) || tripsData[0];
       const tripId = selected?.trip_id || null;
-      if (tripId !== tripSelection.current.activeTripId) setActiveTripId(tripId);
-      if (!tripId) return;
+      if (!tripId) {
+        if (tripSelection.current.activeTripId !== null) setActiveTripId(null);
+        setTripData(null);
+        try {
+          localStorage.removeItem('yatra_active_trip_id');
+        } catch {
+          // ignore storage errors
+        }
+        return;
+      }
+      if (tripId !== tripSelection.current.activeTripId) {
+        setActiveTripId(tripId);
+        return;
+      }
 
       const [detail, plans, votes, expenses, payments, bookings, ticketSlots, reservations, overview] = await Promise.all([
         apiRequest(`/api/trips/${tripId}`),
@@ -592,7 +677,15 @@ function AppCore({ hasClerk = true, clerkState }) {
         open={authOpen}
         onClose={() => setAuthOpen(false)}
         hasClerk={hasClerk}
+        isYatraSynced={Boolean(user && getChatAuthToken() && (!clerkUser || user.clerk_id === clerkUser.id))}
+        clerkSyncStatus={clerkSyncStatus}
+        clerkSyncError={clerkSyncError}
+        onRetryClerkSync={() => syncClerkSession({ force: true })}
         onAuthSuccess={(u) => {
+          setTripDirectory(null);
+          setTripData(null);
+          setTripLoadError('');
+          setActiveTripId(null);
           setUser(u);
           notify('success', `Signed in as ${u.full_name}`);
         }}
