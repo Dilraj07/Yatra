@@ -401,3 +401,31 @@ def test_trips_grouped_overview_scopes_data_per_trip():
             assert all(int(it["trip_id"]) == tid for it in g["itineraries"])
             assert all(int(p["trip_id"]) == tid for p in g["payments"])
             assert all(int(h["trip_id"]) == tid for h in g["holds"])
+
+
+def test_mount_frontend_spa_serves_assets_and_preserves_api_404(tmp_path):
+    from fastapi import FastAPI
+    from app.main import _mount_frontend_spa
+
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<!doctype html><html><body>YATRA_SPA</body></html>")
+    (dist / "sw.js").write_text("self.addEventListener('fetch', () => {});")
+    (dist / "assets" / "app.js").write_text("console.log('yatra');")
+
+    test_app = FastAPI()
+
+    @test_app.get("/api/ping")
+    def ping():
+        return {"ok": True}
+
+    assert _mount_frontend_spa(test_app, dist) is True
+    client = TestClient(test_app)
+
+    assert "YATRA_SPA" in client.get("/").text
+    assert "YATRA_SPA" in client.get("/trips/123").text
+    assert "addEventListener" in client.get("/sw.js").text
+    assert "console.log" in client.get("/assets/app.js").text
+    assert client.get("/api/ping").json() == {"ok": True}
+    assert client.get("/api/does-not-exist").status_code == 404
+    assert "YATRA_SPA" in client.get("/../../etc/passwd").text

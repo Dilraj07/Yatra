@@ -1,11 +1,9 @@
 services:
   - type: web
-    name: yatra-api
-    runtime: python
+    name: yatra
+    runtime: docker
     plan: free
-    rootDir: backend
-    buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    dockerfilePath: ./Dockerfile
     healthCheckPath: /api/health/ready
     envVars:
       - key: DATABASE_URL
@@ -14,8 +12,6 @@ services:
         value: ""
       - key: JWT_SECRET
         generateValue: true
-      - key: CORS_ORIGINS
-        sync: false
       - key: DEV_AUTH_BYPASS
         value: "false"
       - key: ALLOW_SANDBOX_FALLBACK

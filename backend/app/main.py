@@ -1,12 +1,14 @@
 import asyncio
 import logging
+from pathlib import Path
 import time
 from contextlib import asynccontextmanager
 
 import psycopg
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.core.config import settings
 from app.core.db import close_db, get_pg_conn, init_db
@@ -98,3 +100,34 @@ def health_ready():
         return {"status": "ready", "postgres": True}
     except Exception as exc:
         return JSONResponse(status_code=503, content={"status": "not_ready", "postgres": False, "detail": str(exc)})
+
+
+_FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+
+
+def _mount_frontend_spa(application: FastAPI, dist_dir: Path | None = None) -> bool:
+    """Serve built Vite PWA assets and SPA fallback when frontend/dist is bundled."""
+    target = (dist_dir or _FRONTEND_DIST).resolve()
+    index_file = target / "index.html"
+    if not index_file.is_file():
+        return False
+
+    assets_dir = target / "assets"
+    if assets_dir.is_dir():
+        application.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
+
+    @application.get("/{full_path:path}", include_in_schema=False)
+    def serve_spa(full_path: str = ""):
+        clean = full_path.lstrip("/")
+        if clean == "api" or clean.startswith("api/") or clean in ("docs", "redoc", "openapi.json"):
+            raise HTTPException(status_code=404, detail="Not Found")
+        if clean:
+            candidate = (target / clean).resolve()
+            if candidate.is_relative_to(target) and candidate.is_file():
+                return FileResponse(candidate)
+        return FileResponse(index_file)
+
+    return True
+
+
+_mount_frontend_spa(app)
