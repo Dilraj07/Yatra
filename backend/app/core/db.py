@@ -57,7 +57,7 @@ def ensure_chat_schema() -> None:
             continue
         try:
             sql = sql_path.read_text(encoding="utf-8")
-            with pg_pool.connection(timeout=2.0) as conn:
+            with pg_pool.connection(timeout=settings.pg_pool_timeout_secs) as conn:
                 conn.execute(sql)
                 conn.commit()
             logger.info("Verified %s in PostgreSQL.", filename)
@@ -71,8 +71,11 @@ def init_db() -> None:
     global pg_pool, mongo_client
     pg_pool = ConnectionPool(
         conninfo=settings.database_url,
-        min_size=2,
-        max_size=15,
+        min_size=1,
+        max_size=10,
+        timeout=settings.pg_pool_timeout_secs,
+        max_idle=240.0,
+        check=getattr(ConnectionPool, "check_connection", None),
         kwargs={"row_factory": dict_row},
         open=True,
     )
@@ -98,7 +101,7 @@ def close_db() -> None:
 def get_pg_conn() -> Generator[psycopg.Connection[Any], None, None]:
     if pg_pool is None:
         raise RuntimeError("PostgreSQL connection pool is not initialized")
-    with pg_pool.connection(timeout=0.6) as conn:
+    with pg_pool.connection(timeout=settings.pg_pool_timeout_secs) as conn:
         yield conn
 
 

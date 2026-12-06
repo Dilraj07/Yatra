@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     jwt_exp_hours: int = 24
     dev_auth_bypass: bool = False
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    render_external_url: str = ""
+    pg_pool_timeout_secs: float = 10.0
 
     # OpenAI Integration (accepts OPEN_AI_API, OPENAI_API_KEY, openai_api_key)
     openai_api_key: str = Field(
@@ -62,6 +64,13 @@ class Settings(BaseSettings):
     def _strip_placeholder_keys(cls, v: str) -> str:
         val = str(v or "").strip()
         return "" if "placeholder" in val.lower() else val
+
+    def get_allowed_origins(self) -> list[str]:
+        origins = [o.strip().rstrip("/") for o in self.cors_origins.split(",") if o.strip()]
+        ext = self.render_external_url.strip().rstrip("/")
+        if ext and ext not in origins:
+            origins.append(ext)
+        return origins
 
 
 settings = Settings()

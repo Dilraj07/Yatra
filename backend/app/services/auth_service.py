@@ -1,3 +1,4 @@
+from contextvars import ContextVar
 import secrets
 from typing import Any
 
@@ -9,6 +10,8 @@ from app.core.exceptions import UnauthorizedError
 from app.core.security import create_access_token, hash_password, verify_password
 from app.repositories import user_repo
 from app.schemas.auth import ClerkSyncRequest, LoginRequest, RegisterRequest
+
+_REQUEST_ORIGIN: ContextVar[str] = ContextVar("_REQUEST_ORIGIN", default="")
 
 
 def register_user(payload: RegisterRequest) -> dict[str, Any]:
@@ -45,8 +48,12 @@ def _verify_clerk_profile(token: str, clerk_id: str, email: str) -> None:
             claims = jwt.decode(token, jwt.PyJWK.from_dict(key).key, algorithms=["RS256"], options={
                 "require": ["sub", "sid", "exp", "nbf", "iat", "azp"],
             })
-            authorized_origins = {origin.strip() for origin in settings.cors_origins.split(",")}
-            if claims["sub"] != clerk_id or claims["azp"] not in authorized_origins:
+            authorized_origins = set(settings.get_allowed_origins())
+            req_origin = _REQUEST_ORIGIN.get("").strip().rstrip("/")
+            if req_origin:
+                authorized_origins.add(req_origin)
+            azp = str(claims.get("azp") or "").rstrip("/")
+            if claims["sub"] != clerk_id or azp not in authorized_origins:
                 raise UnauthorizedError("Invalid Clerk user session.")
             profile = client.get(f"/users/{clerk_id}").raise_for_status().json()
     except (httpx.HTTPError, jwt.PyJWTError, KeyError, StopIteration, TypeError, ValueError) as exc:
@@ -60,9 +67,17 @@ def _verify_clerk_profile(token: str, clerk_id: str, email: str) -> None:
         raise UnauthorizedError("The Clerk account must verify this email address.")
 
 
-def sync_clerk_user(payload: ClerkSyncRequest, session_token: str = "") -> dict[str, Any]:
+def sync_clerk_user(
+    payload: ClerkSyncRequest,
+    session_token: str = "",
+    request_origin: str = "",
+) -> dict[str, Any]:
     email = payload.email.lower().strip()
-    _verify_clerk_profile(session_token, payload.clerk_id or "", email)
+    tok_ctx = _REQUEST_ORIGIN.set(request_origin)
+    try:
+        _verify_clerk_profile(session_token, payload.clerk_id or "", email)
+    finally:
+        _REQUEST_ORIGIN.reset(tok_ctx)
 
     user = user_repo.get_user_by_email(email)
     if not user:

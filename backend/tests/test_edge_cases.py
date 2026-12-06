@@ -429,3 +429,66 @@ def test_mount_frontend_spa_serves_assets_and_preserves_api_404(tmp_path):
     assert client.get("/api/ping").json() == {"ok": True}
     assert client.get("/api/does-not-exist").status_code == 404
     assert "YATRA_SPA" in client.get("/../../etc/passwd").text
+
+
+def test_clerk_sync_accepts_forwarded_render_origin(monkeypatch):
+    from app.services import auth_service
+    from app.repositories import user_repo
+
+    class FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            return self
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, headers=None):
+            if url == "/jwks":
+                return FakeResp({"keys": [{"kid": "kid_r"}]})
+            return FakeResp({
+                "email_addresses": [
+                    {"email_address": "arya@yatra.local", "verification": {"status": "verified"}}
+                ]
+            })
+
+    monkeypatch.setattr(settings, "cors_origins", "http://localhost:5173")
+    monkeypatch.setattr(settings, "render_external_url", "https://example.onrender.com")
+    assert "https://example.onrender.com" in settings.get_allowed_origins()
+    assert settings.pg_pool_timeout_secs >= 5.0
+
+    monkeypatch.setattr(auth_service.settings, "clerk_secret_key", "sk_test_mock")
+    monkeypatch.setattr(auth_service.httpx, "Client", FakeClient)
+    monkeypatch.setattr(auth_service.jwt, "get_unverified_header", lambda _t: {"kid": "kid_r"})
+    monkeypatch.setattr(auth_service.jwt.PyJWK, "from_dict", classmethod(lambda cls, d: type("K", (), {"key": "k"})()))
+    monkeypatch.setattr(
+        auth_service.jwt,
+        "decode",
+        lambda token, key, **kw: {"sub": "user_r", "azp": "https://yatra-yozh.onrender.com"},
+    )
+    monkeypatch.setattr(user_repo, "get_user_by_email", lambda e: {"user_id": 2, "email": e, "full_name": "Arya"})
+
+    client = TestClient(app)
+    r = client.post(
+        "/api/auth/clerk-sync",
+        headers={
+            "Authorization": "Bearer fake.jwt.token",
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-Host": "yatra-yozh.onrender.com",
+        },
+        json={"email": "arya@yatra.local", "full_name": "Arya", "clerk_id": "user_r"},
+    )
+    assert r.status_code == 200
+    assert "access_token" in r.json()
