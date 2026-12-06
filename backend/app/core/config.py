@@ -72,5 +72,11 @@ class Settings(BaseSettings):
             origins.append(ext)
         return origins
 
+    def get_chat_invite_base_url(self) -> str:
+        base = self.chat_invite_base_url.strip().rstrip("/")
+        if base == "http://localhost:5173" and self.render_external_url.strip():
+            return self.render_external_url.strip().rstrip("/")
+        return base
+
 
 settings = Settings()

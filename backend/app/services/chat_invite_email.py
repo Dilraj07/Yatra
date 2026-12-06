@@ -8,7 +8,7 @@ from app.core.config import settings
 
 def send_group_invitation(recipient: str, group: str, inviter: str, code: str) -> None:
     query = urlencode({"invite": code})
-    link = f"{settings.chat_invite_base_url.rstrip('/')}/?{query}"
+    link = f"{settings.get_chat_invite_base_url()}/?{query}"
     message = EmailMessage()
     message["Subject"] = "You're invited to a Yatra group"
     message["From"] = settings.smtp_from

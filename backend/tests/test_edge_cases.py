@@ -492,3 +492,12 @@ def test_clerk_sync_accepts_forwarded_render_origin(monkeypatch):
     )
     assert r.status_code == 200
     assert "access_token" in r.json()
+
+
+def test_chat_invite_base_url_uses_render_external_url_by_default(monkeypatch):
+    monkeypatch.setattr(settings, "chat_invite_base_url", "http://localhost:5173")
+    monkeypatch.setattr(settings, "render_external_url", "https://yatra-yozh.onrender.com/")
+    assert settings.get_chat_invite_base_url() == "https://yatra-yozh.onrender.com"
+
+    monkeypatch.setattr(settings, "chat_invite_base_url", "https://custom.yatra.app/")
+    assert settings.get_chat_invite_base_url() == "https://custom.yatra.app"
