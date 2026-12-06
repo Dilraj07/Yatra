@@ -2,13 +2,15 @@ from contextlib import contextmanager
 import logging
 from pathlib import Path
 from typing import Any, Generator
+from urllib.parse import urlparse
 
 import psycopg
 from psycopg.rows import dict_row
-from psycopg_pool import ConnectionPool
+from psycopg_pool import ConnectionPool, PoolTimeout
 from pymongo import MongoClient
 
 from app.core.config import settings
+from app.core.exceptions import DomainError
 
 logger = logging.getLogger("yatra.db")
 
@@ -67,10 +69,43 @@ def ensure_chat_schema() -> None:
             logger.warning("Migration %s skipped/deferred: %s", filename, exc)
 
 
+def _normalized_database_url() -> str:
+    url = (settings.database_url or "").strip()
+    if url.startswith("postgres://"):
+        return "postgresql://" + url[len("postgres://"):]
+    return url
+
+
+def _safe_db_target(url: str) -> str:
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname or "unknown-host"
+        port = f":{parsed.port}" if parsed.port else ""
+        db = parsed.path or "/postgres"
+        return f"{host}{port}{db}"
+    except Exception:
+        return "invalid-url"
+
+
+def diagnose_pg_connection() -> str:
+    """Probe PostgreSQL directly to expose sanitized host + root error when pool checkout times out."""
+    url = _normalized_database_url()
+    target = _safe_db_target(url)
+    try:
+        with psycopg.connect(url, connect_timeout=2) as conn:
+            conn.execute("SELECT 1")
+        return f"target={target} | direct connect succeeded (pool saturated)"
+    except Exception as exc:
+        msg = str(exc).strip().replace("\n", " ")
+        return f"target={target} | {type(exc).__name__}: {msg}"
+
+
 def init_db() -> None:
     global pg_pool, mongo_client
+    db_url = _normalized_database_url()
+    logger.info("Initializing PostgreSQL pool for %s", _safe_db_target(db_url))
     pg_pool = ConnectionPool(
-        conninfo=settings.database_url,
+        conninfo=db_url,
         min_size=1,
         max_size=10,
         timeout=settings.pg_pool_timeout_secs,
@@ -101,8 +136,15 @@ def close_db() -> None:
 def get_pg_conn() -> Generator[psycopg.Connection[Any], None, None]:
     if pg_pool is None:
         raise RuntimeError("PostgreSQL connection pool is not initialized")
-    with pg_pool.connection(timeout=settings.pg_pool_timeout_secs) as conn:
-        yield conn
+    try:
+        with pg_pool.connection(timeout=settings.pg_pool_timeout_secs) as conn:
+            yield conn
+    except PoolTimeout as exc:
+        raise DomainError(
+            f"Database connection failed ({diagnose_pg_connection()})",
+            status_code=503,
+            error_code="DATABASE_UNAVAILABLE",
+        ) from exc
 
 
 def get_mongo_db():

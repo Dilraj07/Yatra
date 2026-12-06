@@ -586,3 +586,36 @@ def test_clerk_sync_handles_multihop_forwarded_headers_and_optional_azp(monkeypa
         json={"email": "arya@yatra.local", "full_name": "Arya", "clerk_id": "user_m"},
     )
     assert r_bad_azp.status_code == 401
+
+
+def test_db_diagnostic_normalizes_scheme_and_strips_credentials(monkeypatch):
+    from contextlib import contextmanager
+    from psycopg_pool import PoolTimeout
+    from app.core import db as core_db
+
+    monkeypatch.setattr(settings, "database_url", "postgres://secretuser:supersecret@db.example.com:5432/yatra_db?sslmode=require")
+    assert core_db._normalized_database_url().startswith("postgresql://secretuser:supersecret@")
+    assert core_db._safe_db_target(settings.database_url) == "db.example.com:5432/yatra_db"
+
+    def fail_connect(url, **kwargs):
+        raise OSError("connection refused")
+
+    class FailingPool:
+        @contextmanager
+        def connection(self, timeout=None):
+            raise PoolTimeout("couldn't get a connection after 10.00 sec")
+            yield  # pragma: no cover
+
+    monkeypatch.setattr(core_db.psycopg, "connect", fail_connect)
+    monkeypatch.setattr(core_db, "pg_pool", FailingPool())
+    diag = core_db.diagnose_pg_connection()
+    assert "db.example.com:5432/yatra_db" in diag
+    assert "supersecret" not in diag
+    assert "secretuser" not in diag
+    assert "connection refused" in diag
+
+    client = TestClient(app)
+    r_login = client.post("/api/auth/login", json={"email": "dilraj@yatra.local", "password": "yatra123"})
+    assert r_login.status_code == 503
+    assert "db.example.com:5432/yatra_db" in r_login.json()["detail"]["message"]
+    assert "supersecret" not in r_login.text
