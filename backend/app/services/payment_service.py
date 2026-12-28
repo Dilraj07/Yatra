@@ -383,7 +383,7 @@ def handle_razorpay_webhook(raw_body: bytes, signature: str, event_payload: dict
         return {"status": "captured", **res}
 
     if event == "payment.failed":
-        if payment["status"] in ("CREATED", "PENDING"):
+        if payment["status"] in ("CREATED", "AUTHORIZED"):
             reason = str(entity.get("error_description") or "Webhook reported payment failure")
             payment_repo.mark_payment_failed(int(payment["payment_id"]), reason)
         return {"status": "marked_failed", "order_id": order_id}
@@ -440,6 +440,14 @@ def get_trip_payment_summary(trip_id: int) -> dict[str, Any]:
 
     payments = payment_repo.list_trip_payments(trip_id)
     total_captured = round(sum(float(p["amount_inr"]) for p in payments if p["status"] == "CAPTURED"), 2)
+    booking_captured = round(
+        sum(
+            float(p["amount_inr"])
+            for p in payments
+            if p["status"] == "CAPTURED" and p.get("purpose") != "EXPENSE_SETTLEMENT"
+        ),
+        2,
+    )
     total_refunded = round(sum(float(p["amount_inr"]) for p in payments if p["status"] == "REFUNDED"), 2)
 
     itins = itinerary_repo.list_trip_itineraries(trip_id)
@@ -449,7 +457,7 @@ def get_trip_payment_summary(trip_id: int) -> dict[str, Any]:
 
     paid_by_user: dict[int, float] = {}
     for p in payments:
-        if p["status"] == "CAPTURED":
+        if p["status"] == "CAPTURED" and p.get("purpose") != "EXPENSE_SETTLEMENT":
             uid = int(p["user_id"])
             paid_by_user[uid] = round(paid_by_user.get(uid, 0.0) + float(p["amount_inr"]), 2)
 
@@ -471,6 +479,6 @@ def get_trip_payment_summary(trip_id: int) -> dict[str, Any]:
         "itinerary_status": active_itin["status"] if active_itin else "NONE",
         "itinerary_total_inr": itinerary_total,
         "per_member_share_inr": per_member_share,
-        "outstanding_inr": max(0.0, round(itinerary_total - total_captured, 2)),
+        "outstanding_inr": max(0.0, round(itinerary_total - booking_captured, 2)),
         "member_breakdown": member_breakdown,
     }

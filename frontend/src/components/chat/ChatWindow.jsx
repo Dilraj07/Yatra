@@ -689,14 +689,16 @@ export default function ChatWindow({
                           const appCnt = prop ? prop.approve_count ?? r.approve_count ?? 0 : r.approve_count ?? 0;
                           const votes = prop?.votes || [];
                           const myVote = votes.find((v) => Number(v.user_id) === Number(currentUserId))?.choice;
-                          const allAccepted = r.all_members_accepted || (appCnt >= memberCnt && (r.reject_count || 0) === 0);
+                          const reqCnt = r.required_votes || memberCnt;
+                          const qPct = r.quorum_pct || 100;
+                          const quorumMet = Boolean(r.quorum_met ?? r.all_members_accepted);
                           const isApproved = r.itinerary_status === 'APPROVED' || r.itinerary_status === 'CONFIRMED';
                           return (
                             <div className="mt-2 p-2.5 rounded-xl border border-hairline bg-white space-y-2">
                               <div className="flex items-center justify-between text-[11px] font-semibold text-black">
-                                <span>Group Acceptance ({appCnt}/{memberCnt})</span>
+                                <span>Group Approval ({appCnt}/{reqCnt} · {qPct}%)</span>
                                 <span className="text-[10px] text-black/60">
-                                  {isApproved ? 'APPROVED' : allAccepted ? 'Ready to confirm' : 'All members needed'}
+                                  {isApproved ? 'APPROVED' : quorumMet ? 'Ready to confirm' : 'Waiting for quorum'}
                                 </span>
                               </div>
                               {(votes.length > 0 || members.length > 0) && (

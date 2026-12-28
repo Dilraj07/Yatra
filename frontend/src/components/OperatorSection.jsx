@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { apiRequest } from '../api/client';
 import TripContextBar from './TripContextBar';
-import { formatTripWindow } from '../utils/tripUtils';
+import { formatTripWindow, inferTripContext } from '../utils/tripUtils';
 
 export default function OperatorSection({
   activeTripId,
@@ -20,6 +20,49 @@ export default function OperatorSection({
   const [viewMode, setViewMode] = useState('active');
   const [seatsByLeg, setSeatsByLeg] = useState({});
   const [pending, setPending] = useState(null);
+  const [livePlaces, setLivePlaces] = useState([]);
+  const [discovering, setDiscovering] = useState(false);
+
+  const tripCtx = useMemo(() => inferTripContext(tripDetail, itineraries), [tripDetail, itineraries]);
+
+  async function discoverMonumentPois() {
+    setDiscovering(true);
+    try {
+      const res = await apiRequest(`/api/radar/places?city=${encodeURIComponent(tripCtx.cityName || 'Goa')}&limit=6`);
+      setLivePlaces(res?.places || []);
+      if (!(res?.places || []).length) {
+        notify('error', `No live attractions found near ${tripCtx.cityName}.`);
+      }
+    } catch (err) {
+      notify('error', err.message);
+    } finally {
+      setDiscovering(false);
+    }
+  }
+
+  async function saveLivePoi(place) {
+    if (!Number.isFinite(place.lat) || !Number.isFinite(place.lon)) return;
+    setPending(`poi-${place.name}`);
+    try {
+      await apiRequest('/api/inventory/pois', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: place.name,
+          city: tripCtx.cityName || 'Goa',
+          lat: place.lat,
+          lon: place.lon,
+          capacity_managed: true,
+          description: `${place.category || 'Attraction'} discovered via live OSM Overpass`,
+        }),
+      });
+      notify('success', `Saved "${place.name}" into PostgreSQL POI inventory.`);
+      await onRefresh(activeTripId);
+    } catch (err) {
+      notify('error', err.message, err.pgDetail);
+    } finally {
+      setPending(null);
+    }
+  }
 
   const groupedTripHolds = useMemo(
     () => (groupedOverview || []).filter((g) => (g.holds || []).length > 0),
@@ -204,6 +247,40 @@ export default function OperatorSection({
                 </div>
               </div>
             ))}
+          </section>
+
+          <section className="editorial-card space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="font-bold">Live landmark discovery ({tripCtx.cityName})</h3>
+                <p className="text-xs text-black/60">Pull real monuments &amp; sights via OpenStreetMap Overpass and save to your POI catalog.</p>
+              </div>
+              <button type="button" onClick={discoverMonumentPois} disabled={discovering} className="btn-secondary text-xs">
+                {discovering ? 'Searching…' : `Find Live Sights in ${tripCtx.cityName}`}
+              </button>
+            </div>
+            {livePlaces.length > 0 && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {livePlaces.map((p, idx) => (
+                  <div key={`${p.name}-${idx}`} className="rounded-md border border-hairline bg-surface-soft p-3 flex items-center justify-between gap-2 text-xs">
+                    <div className="min-w-0">
+                      <div className="font-semibold truncate">{p.name}</div>
+                      <div className="text-black/60 font-mono">{p.category}</div>
+                    </div>
+                    {Number.isFinite(p.lat) && Number.isFinite(p.lon) && (
+                      <button
+                        type="button"
+                        onClick={() => saveLivePoi(p)}
+                        disabled={Boolean(pending)}
+                        className="btn-secondary text-[11px] py-1 px-2.5 shrink-0"
+                      >
+                        {pending === `poi-${p.name}` ? 'Saving…' : 'Save POI'}
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
           </section>
         </>
       )}

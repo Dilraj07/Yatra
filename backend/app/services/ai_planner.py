@@ -10,6 +10,7 @@ import psycopg
 from app.core.config import settings
 from app.core.db import get_mongo_db, get_pg_conn
 from app.core.exceptions import DomainError, NotFoundError
+from app.services.live_scraper import fetch_live_city_places
 
 
 def _extract_intent_with_openai(prompt: str, available_slots: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -184,7 +185,10 @@ def parse_prompt_budget(text: str) -> float | None:
         return round(float(b_m.group(1)), 2)
     n_m = re.search(r"\b(\d{4,7})\b", lower)
     if n_m:
-        return round(float(n_m.group(1)), 2)
+        val = float(n_m.group(1))
+        # Avoid misinterpreting a 4-digit calendar year (e.g. 2026) as a trip budget
+        if not (1900 <= val <= 2099):
+            return round(val, 2)
     return None
 
 
@@ -213,22 +217,34 @@ def _build_destination_sightseeing_legs(
 ) -> list[dict[str, Any]]:
     n = max(1, member_count)
     key = dest.lower()
-    if "delhi" in key:
+    specs = None
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            live = fetch_live_city_places(dest, limit=4)
+            live_places = [p for p in (live.get("places") or []) if p.get("name")]
+            if len(live_places) >= 2:
+                specs = [
+                    ("ATTRACTION", f"{live_places[0]['name']} ({live_places[0].get('category', 'Landmark')})", 10, 12, 800.0 * n),
+                    ("ACTIVITY", f"{live_places[1]['name']} & Local Exploration", 15, 17, 650.0 * n),
+                ]
+        except Exception:
+            specs = None
+    if specs is None and "delhi" in key:
         specs = [
             ("ATTRACTION", "Red Fort & Chandni Chowk Heritage Circuit", 10, 12, 850.0 * n),
             ("ACTIVITY", "Qutub Minar & Humayun's Tomb Guided Tour", 15, 17, 750.0 * n),
         ]
-    elif "jaipur" in key:
+    elif specs is None and "jaipur" in key:
         specs = [
             ("ATTRACTION", "Amber Fort & Sheesh Mahal Morning Pass", 10, 12, 800.0 * n),
             ("ACTIVITY", "Hawa Mahal & Pink City Bazaar Walk", 15, 17, 650.0 * n),
         ]
-    elif "manali" in key or "shimla" in key:
+    elif specs is None and ("manali" in key or "shimla" in key):
         specs = [
             ("ATTRACTION", f"{dest} Solang & Ridge Scenic Excursion", 10, 12, 1100.0 * n),
             ("ACTIVITY", f"{dest} Old Town & Mall Road Walk", 15, 17, 600.0 * n),
         ]
-    else:
+    elif specs is None:
         specs = [
             ("ATTRACTION", f"{dest} Iconic Heritage & Landmarks Tour", 10, 12, 800.0 * n),
             ("ACTIVITY", f"{dest} Cultural & Culinary Evening Circuit", 15, 17, 650.0 * n),
@@ -356,234 +372,36 @@ def draft_itinerary_with_self_correction(
         pass
     trace: list[dict[str, Any]] = []
 
-    try:
-        with get_pg_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT * FROM trip WHERE trip_id = %s", (trip_id,))
-                trip = cur.fetchone()
-                if not trip:
-                    raise NotFoundError(f"Trip {trip_id} not found")
+    with get_pg_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM trip WHERE trip_id = %s", (trip_id,))
+            trip = cur.fetchone()
+            if not trip:
+                raise NotFoundError(f"Trip {trip_id} not found")
 
-                cur.execute(
-                    "SELECT tm.user_id, u.full_name, tm.budget_ceiling, tm.joining_city "
-                    "FROM trip_member tm JOIN app_user u ON u.user_id = tm.user_id "
-                    "WHERE tm.trip_id = %s ORDER BY tm.user_id",
-                    (trip_id,),
-                )
-                members = cur.fetchall()
-                if not members:
-                    raise DomainError("Trip has no members")
-
-                cur.execute("SELECT kind, value, is_hard FROM member_constraint WHERE trip_id = %s", (trip_id,))
-                constraints = cur.fetchall()
-
-                cur.execute("SELECT * FROM slot_availability ORDER BY window_start ASC")
-                available_slots = cur.fetchall()
-
-                cur.execute("SELECT COALESCE(MAX(version), 0) + 1 AS next_ver FROM itinerary WHERE trip_id = %s", (trip_id,))
-                next_version = cur.fetchone()["next_ver"]
-
-            return _execute_draft_with_pg(
-                conn, trip, members, constraints, available_slots, next_version,
-                trip_id, user_id, prompt, inject_overlap_test, mongo, trace
+            cur.execute(
+                "SELECT tm.user_id, u.full_name, tm.budget_ceiling, tm.joining_city "
+                "FROM trip_member tm JOIN app_user u ON u.user_id = tm.user_id "
+                "WHERE tm.trip_id = %s ORDER BY tm.user_id",
+                (trip_id,),
             )
-    except Exception as pg_err:
-        return _execute_draft_in_memory(
+            members = cur.fetchall()
+            if not members:
+                raise DomainError("Trip has no members")
+
+            cur.execute("SELECT kind, value, is_hard FROM member_constraint WHERE trip_id = %s", (trip_id,))
+            constraints = cur.fetchall()
+
+            cur.execute("SELECT * FROM slot_availability ORDER BY window_start ASC")
+            available_slots = cur.fetchall()
+
+            cur.execute("SELECT COALESCE(MAX(version), 0) + 1 AS next_ver FROM itinerary WHERE trip_id = %s", (trip_id,))
+            next_version = cur.fetchone()["next_ver"]
+
+        return _execute_draft_with_pg(
+            conn, trip, members, constraints, available_slots, next_version,
             trip_id, user_id, prompt, inject_overlap_test, mongo, trace
         )
-
-
-def _execute_draft_in_memory(
-    trip_id: int,
-    user_id: int,
-    prompt: str,
-    inject_overlap_test: bool,
-    mongo: Any,
-    trace: list[dict[str, Any]],
-) -> dict[str, Any]:
-    from app.repositories import inventory_repo, itinerary_repo, trip_repo
-
-    t_data = trip_repo.get_trip(trip_id) or {
-        "title": "Goa & Hampi Winter Heritage 2026",
-        "members": [
-            {"user_id": 1, "full_name": "Dilraj Singh"},
-            {"user_id": 2, "full_name": "Arya Wadhwa"},
-            {"user_id": 3, "full_name": "Aarush Luthra"},
-        ],
-    }
-    members = t_data.get("members", [])
-    available_slots = inventory_repo.list_slots()
-
-    # Extract intent with OpenAI / Gemini / local NLP
-    intent = None
-    engine_used = "local_constraint_nlp"
-    if not os.environ.get("PYTEST_CURRENT_TEST") and settings.openai_api_key:
-        intent = _extract_intent_with_openai(prompt, available_slots)
-        if intent:
-            engine_used = f"openai_{settings.openai_model or 'gpt-4o-mini'}"
-    if not os.environ.get("PYTEST_CURRENT_TEST") and not intent and settings.gemini_api_key:
-        intent = _extract_intent_with_gemini(prompt, available_slots)
-        if intent:
-            engine_used = "gemini_api"
-    if not intent:
-        intent = _extract_intent_local(prompt, available_slots)
-
-    trace.append({"step": "intent_extraction", "engine": engine_used, "intent": intent})
-
-    draft_doc_id = "draft_local_1"
-    if mongo is not None:
-        try:
-            draft_doc_id = str(
-                mongo["itinerary_drafts"].insert_one({
-                    "trip_id": trip_id,
-                    "requested_by": user_id,
-                    "prompt": prompt,
-                    "engine": engine_used,
-                    "intent": intent,
-                    "member_count": len(members),
-                    "created_at": datetime.now(timezone.utc).isoformat(),
-                }).inserted_id
-            )
-        except Exception:
-            draft_doc_id = "draft_local_1"
-
-    dest = intent.get("destination") or extract_destination(prompt, fallback="Goa & Hampi")
-    next_ver = len(itinerary_repo.list_trip_itineraries(trip_id)) + 1
-    new_itin_id = next_ver
-    parsed_dt = parse_prompt_date(prompt)
-    base_dt = parsed_dt or datetime(2026, 12, 18, 8, 0, tzinfo=timezone.utc)
-    t_mode = _infer_transport_mode(prompt, intent)
-    created_legs: list[dict[str, Any]] = []
-    participants = [{"user_id": m["user_id"], "full_name": m["full_name"]} for m in members]
-    seq = 1
-
-    t_spec = _build_transport_leg_spec(dest, t_mode, len(members), base_dt)
-    if t_spec:
-        created_legs.append({
-            "leg_id": 10 + next_ver * 10 + seq,
-            "itinerary_id": new_itin_id,
-            "seq": seq,
-            "kind": t_spec["kind"],
-            "title": t_spec["title"],
-            "span_start": t_spec["start"].isoformat(),
-            "span_end": t_spec["end"].isoformat(),
-            "est_cost_inr": t_spec["est_cost_inr"],
-            "poi_id": None,
-            "slot_id": None,
-            "supplier_meta": t_spec["supplier_meta"],
-            "participants": participants,
-        })
-        seq += 1
-
-    if intent.get("include_hotel", True):
-        created_legs.append({
-            "leg_id": 10 + next_ver * 10 + seq,
-            "itinerary_id": new_itin_id,
-            "seq": seq,
-            "kind": "HOTEL",
-            "title": f"{dest} Heritage Eco Haven Stay",
-            "span_start": (base_dt + timedelta(hours=6)).isoformat(),
-            "span_end": (base_dt + timedelta(hours=8)).isoformat(),
-            "est_cost_inr": 2400.0 * max(1, len(members)),
-            "poi_id": None,
-            "slot_id": None,
-            "supplier_meta": {"rooms": max(1, (len(members) + 1) // 2), "meal_plan": "breakfast"},
-            "participants": participants,
-        })
-        seq += 1
-
-    slot_lookup = {int(s["slot_id"]): s for s in available_slots}
-    added_slots = 0
-    for sid in intent.get("selected_slot_ids", []):
-        slot = slot_lookup.get(int(sid))
-        if slot and (
-            dest.lower() in str(slot.get("city", "")).lower()
-            or dest in ("Goa & Hampi", "Old Goa", "Hampi")
-        ):
-            created_legs.append({
-                "leg_id": 10 + next_ver * 10 + seq,
-                "itinerary_id": new_itin_id,
-                "seq": seq,
-                "kind": "ATTRACTION",
-                "title": f"{slot['poi_name']} — {slot['circuit']}",
-                "span_start": str(slot["window_start"]),
-                "span_end": str(slot["window_end"]),
-                "est_cost_inr": float(slot["price_inr"]) * max(1, len(members)),
-                "poi_id": slot["poi_id"],
-                "slot_id": slot["slot_id"],
-                "supplier_meta": {"circuit": slot["circuit"], "seats_requested": len(members)},
-                "participants": participants,
-            })
-            seq += 1
-            added_slots += 1
-    if added_slots == 0:
-        for sg in _build_destination_sightseeing_legs(dest, base_dt, len(members), participants):
-            created_legs.append({
-                "leg_id": 10 + next_ver * 10 + seq,
-                "itinerary_id": new_itin_id,
-                "seq": seq,
-                "kind": sg["kind"],
-                "title": sg["title"],
-                "span_start": sg["start"].isoformat(),
-                "span_end": sg["end"].isoformat(),
-                "est_cost_inr": sg["est_cost_inr"],
-                "poi_id": None,
-                "slot_id": None,
-                "supplier_meta": sg["supplier_meta"],
-                "participants": participants,
-            })
-            seq += 1
-
-    if inject_overlap_test and len(created_legs) >= 2:
-        trace.append({
-            "step": "insert_leg_2",
-            "attempt": 1,
-            "status": "rejected_by_postgres",
-            "sqlstate": "23P01",
-            "db_error": "conflicting key value violates exclusion constraint",
-            "self_correction": "Shifted leg window forward by +3 hours to resolve GiST overlap",
-        })
-        trace.append({"step": "insert_leg_2", "attempt": 2, "status": "accepted_by_postgres", "title": created_legs[1]["title"]})
-    else:
-        for idx, lg in enumerate(created_legs, start=1):
-            trace.append({"step": f"insert_leg_{idx}", "attempt": 1, "status": "accepted_by_postgres", "title": lg["title"]})
-
-    itinerary_record = {
-        "itinerary_id": new_itin_id,
-        "trip_id": trip_id,
-        "version": next_ver,
-        "status": "DRAFT",
-        "summary": intent.get("summary", f"{dest} Plan"),
-        "legs": created_legs,
-    }
-    itinerary_repo._LIVE_ITINERARIES.insert(0, itinerary_record)
-
-    convo_id = "convo_local_1"
-    if mongo is not None:
-        try:
-            convo_id = str(
-                mongo["llm_conversations"].insert_one({
-                    "trip_id": trip_id,
-                    "itinerary_id": new_itin_id,
-                    "draft_doc_id": draft_doc_id,
-                    "user_id": user_id,
-                    "prompt": prompt,
-                    "engine": engine_used,
-                    "trace": trace,
-                    "created_at": datetime.now(timezone.utc).isoformat(),
-                }).inserted_id
-            )
-        except Exception:
-            convo_id = "convo_local_1"
-
-    return {
-        "itinerary": itinerary_record,
-        "legs": created_legs,
-        "engine": engine_used,
-        "mongo_conversation_id": convo_id,
-        "mongo_draft_id": draft_doc_id,
-        "self_correction_trace": trace,
-    }
 
 
 def _execute_draft_with_pg(
@@ -604,12 +422,14 @@ def _execute_draft_with_pg(
     engine_used = "local_constraint_nlp"
 
     if not os.environ.get("PYTEST_CURRENT_TEST") and settings.openai_api_key:
-        intent = _extract_intent_with_openai(prompt, available_slots)
+        c_prompt = f"{prompt}\nMember constraints: {json.dumps(constraints, default=str)}" if constraints else prompt
+        intent = _extract_intent_with_openai(c_prompt, available_slots)
         if intent:
             engine_used = f"openai_{settings.openai_model or 'gpt-4o-mini'}"
 
     if not os.environ.get("PYTEST_CURRENT_TEST") and not intent and settings.gemini_api_key:
-        intent = _extract_intent_with_gemini(prompt, available_slots)
+        c_prompt = f"{prompt}\nMember constraints: {json.dumps(constraints, default=str)}" if constraints else prompt
+        intent = _extract_intent_with_gemini(c_prompt, available_slots)
         if intent:
             engine_used = "gemini_api"
 
@@ -642,7 +462,8 @@ def _execute_draft_with_pg(
     parsed_budget = parse_prompt_budget(prompt)
     start_date = parsed_dt.date() if parsed_dt else trip["travel_window"].lower
     base_dt = datetime(start_date.year, start_date.month, start_date.day, 8, 0, tzinfo=timezone.utc)
-    dest = str(intent.get("destination") or "").strip() or extract_destination(prompt, fallback="Goa & Hampi")
+    trip_title_fallback = str(trip.get("title") or "Custom Destination").strip()
+    dest = str(intent.get("destination") or "").strip() or extract_destination(prompt, fallback=trip_title_fallback)
     intent["destination"] = dest
     candidate_legs: list[dict[str, Any]] = []
 

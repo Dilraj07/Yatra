@@ -619,3 +619,105 @@ def test_db_diagnostic_normalizes_scheme_and_strips_credentials(monkeypatch):
     assert r_login.status_code == 503
     assert "db.example.com:5432/yatra_db" in r_login.json()["detail"]["message"]
     assert "supersecret" not in r_login.text
+
+
+def test_live_scraper_ssrf_places_and_fx_routes(monkeypatch):
+    from app.core.security import create_access_token
+    from app.services import live_scraper
+    import app.routers.radar as radar_mod
+
+    live_scraper._SCRAPE_CACHE.clear()
+    radar_mod._CACHE.clear()
+
+    # SSRF guards reject loopback & link-local URLs cleanly
+    for bad_url in ("http://127.0.0.1:8001/api/health", "http://169.254.169.254/latest/meta-data", "ftp://example.com/a"):
+        try:
+            live_scraper.validate_public_url(bad_url)
+            assert False, f"Expected ValueError for {bad_url}"
+        except ValueError:
+            pass
+
+    monkeypatch.setattr(live_scraper.socket, "getaddrinfo", lambda host, port, **kw: [(2, 1, 6, "", ("93.184.216.34", 443))])
+
+    class FakeResp:
+        def __init__(self, status_code, payload=None, text="", headers=None):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text
+            self.headers = headers or {}
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                import httpx
+                raise httpx.HTTPStatusError("err", request=None, response=None)
+            return self
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, **kwargs):
+            if "r.jina.ai" in url:
+                return FakeResp(200, text="Title: Jaipur Tourism Guide\n\nAmber Fort is open 8am to 5:30pm.")
+            if "wikipedia.org" in url:
+                return FakeResp(200, payload={
+                    "extract": "Jaipur is the capital of Rajasthan.",
+                    "coordinates": {"lat": 26.9124, "lon": 75.7873},
+                    "content_urls": {"desktop": {"page": "https://en.wikipedia.org/wiki/Jaipur"}},
+                })
+            if "frankfurter" in url:
+                return FakeResp(200, payload={"date": "2026-12-07", "rates": {"INR": 84.55}})
+            if "open-meteo.com" in url:
+                return FakeResp(200, payload={"current_weather": {"temperature": 27.0, "windspeed": 8.0, "weathercode": 0, "time": "2026-12-07T11:00"}})
+            return FakeResp(404)
+
+        def post(self, url, **kwargs):
+            if "overpass-api.de" in url:
+                return FakeResp(200, payload={
+                    "elements": [
+                        {"lat": 26.9855, "lon": 75.8513, "tags": {"name": "Amber Fort", "tourism": "attraction"}},
+                        {"lat": 26.9239, "lon": 75.8267, "tags": {"name": "Hawa Mahal", "historic": "palace"}},
+                    ]
+                })
+            return FakeResp(404)
+
+    monkeypatch.setattr(live_scraper.httpx, "Client", FakeClient)
+    monkeypatch.setattr(radar_mod.httpx, "Client", FakeClient)
+    monkeypatch.setattr(settings, "dev_auth_bypass", False)
+
+    client = TestClient(app)
+
+    # Blank city falls back to DEFAULT_DEST instead of NameError
+    r_blank = client.get("/api/radar/weather?city=")
+    assert r_blank.status_code == 200
+    assert r_blank.json()["city"] == "Goa"
+
+    # Live places discovery
+    r_places = client.get("/api/radar/places?city=Jaipur")
+    assert r_places.status_code == 200
+    pdata = r_places.json()
+    assert pdata["available"] is True
+    assert [p["name"] for p in pdata["places"]] == ["Amber Fort", "Hawa Mahal"]
+
+    # Live FX rate
+    r_fx = client.get("/api/radar/fx?currency=USD")
+    assert r_fx.status_code == 200
+    assert r_fx.json()["fx_to_inr"] == 84.55
+
+    # Scrape endpoint requires auth and enforces SSRF guard
+    assert client.post("/api/radar/scrape", json={"url": "https://example.com"}).status_code == 401
+    tok = create_access_token(1, "dilraj@yatra.local", "Dilraj Singh")
+    assert client.post("/api/radar/scrape", headers={"Authorization": f"Bearer {tok}"}, json={"url": "http://127.0.0.1:8001"}).status_code == 400
+    r_sc = client.post("/api/radar/scrape", headers={"Authorization": f"Bearer {tok}"}, json={"url": "https://asi.nic.in/amber-fort"})
+    assert r_sc.status_code == 200
+    assert r_sc.json()["title"] == "Jaipur Tourism Guide"
+    assert "Amber Fort" in r_sc.json()["excerpt"]

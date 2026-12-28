@@ -5,6 +5,8 @@ import {
   Sun,
   Wind,
   RefreshCw,
+  Compass,
+  Globe,
 } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import TripMap from './TripMap';
@@ -49,6 +51,10 @@ export default function LiveRadarSection({
   const [flightsData, setFlightsData] = useState(null);
   const [hotelsData, setHotelsData] = useState(null);
   const [weatherData, setWeatherData] = useState(null);
+  const [placesData, setPlacesData] = useState(null);
+  const [scrapeUrl, setScrapeUrl] = useState('');
+  const [scrapeResult, setScrapeResult] = useState(null);
+  const [scraping, setScraping] = useState(false);
   const [fareOrigin, setFareOrigin] = useState(() => (joiningCity ? getCityIata(joiningCity) : tripCtx.originIata));
   const [fareDate, setFareDate] = useState(() => firstFlightLegDate || tripCtx.startDate);
   const [faresData, setFaresData] = useState(null);
@@ -71,6 +77,8 @@ export default function LiveRadarSection({
     setCustomCity('');
     setFaresData(null);
     setHotelPricesData(null);
+    setPlacesData(null);
+    setScrapeResult(null);
     setShowAllOverheadFlights(false);
   }, [activeTripId, legDestination, joiningCity, firstFlightLegDate, firstHotelLegDate, tripCtx.cityKey, tripCtx.originIata, tripCtx.startDate, tripCtx.endDate, trip?.end_date]);
 
@@ -138,16 +146,18 @@ export default function LiveRadarSection({
     setLoading(true);
     try {
       const city = cityKey || selectedCity;
-      const [flightsRes, hotelsRes, weatherRes] = await Promise.all([
+      const [flightsRes, hotelsRes, weatherRes, placesRes] = await Promise.all([
         apiRequest(`/api/radar/flights?city=${encodeURIComponent(city)}`).catch(() => null),
         apiRequest(`/api/radar/hotels?city=${encodeURIComponent(city)}`).catch(() => null),
         apiRequest(`/api/radar/weather?city=${encodeURIComponent(city)}`).catch(() => null),
+        apiRequest(`/api/radar/places?city=${encodeURIComponent(city)}`).catch(() => null),
       ]);
 
       if (request !== feedRequest.current) return;
       setFlightsData(flightsRes);
       setHotelsData(hotelsRes);
       setWeatherData(weatherRes);
+      setPlacesData(placesRes);
     } catch (err) {
       if (notify) notify('error', 'Could not load flights & stays: ' + err.message);
     } finally {
@@ -169,6 +179,27 @@ export default function LiveRadarSection({
     setFlightsData(null);
     setHotelsData(null);
     setWeatherData(null);
+    setPlacesData(null);
+    setScrapeResult(null);
+  }
+
+  async function handleScrapeUrl(e, overrideUrl = '') {
+    if (e) e.preventDefault();
+    const targetUrl = (overrideUrl || scrapeUrl).trim();
+    if (!targetUrl) return;
+    if (overrideUrl) setScrapeUrl(overrideUrl);
+    setScraping(true);
+    try {
+      const res = await apiRequest('/api/radar/scrape', {
+        method: 'POST',
+        body: JSON.stringify({ url: targetUrl }),
+      });
+      setScrapeResult(res);
+    } catch (err) {
+      setScrapeResult({ url: targetUrl, available: false, error: err.message });
+    } finally {
+      setScraping(false);
+    }
   }
 
   function handleSearchSubmit(e) {
@@ -619,10 +650,122 @@ export default function LiveRadarSection({
 
             {(!hotelsData?.hotels || hotelsData.hotels.length === 0) && (
               <div className="p-8 text-center text-xs text-black/50 font-mono">
-                {loading ? 'Loading hotel locations?' : hotelsData?.available ? 'No hotel locations found.' : 'Hotel locations are unavailable.'}
+                {loading ? 'Loading hotel locations...' : hotelsData?.available ? 'No hotel locations found.' : 'Hotel locations are unavailable.'}
               </div>
             )}
           </div>
+        </div>
+      </div>
+
+      {/* Live Sights Discovery & Real-Time Web Scraper */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-white border border-hairline rounded-2xl p-6 shadow-xs space-y-4">
+          <div className="flex items-center justify-between pb-3 border-b border-hairline">
+            <div className="flex items-center gap-2">
+              <Compass className="w-4 h-4 text-black" />
+              <span className="caption-mono font-bold text-black">LIVE SIGHTS &amp; DINING</span>
+            </div>
+            <span className="text-[11px] font-mono text-black/60 bg-surface-soft px-2.5 py-0.5 rounded-pill border border-hairline">
+              {placesData?.places?.length || 0} live
+            </span>
+          </div>
+
+          {placesData?.summary && (
+            <div className="rounded-xl bg-surface-soft p-3 border border-hairline text-xs text-black/75 space-y-1.5">
+              <p>{placesData.summary}</p>
+              {placesData.guide_url && (
+                <a
+                  href={placesData.guide_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-sky-700 font-semibold hover:underline inline-block"
+                >
+                  Open Wikipedia guide
+                </a>
+              )}
+            </div>
+          )}
+
+          <div className="space-y-2 max-h-[300px] overflow-y-auto pr-1">
+            {(placesData?.places || []).map((place, idx) => (
+              <div key={`${place.name}-${idx}`} className="rounded-xl bg-surface-soft px-3.5 py-2.5 border border-hairline flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="font-semibold text-xs text-black truncate">{place.name}</div>
+                  <div className="text-[11px] font-mono text-black/55">
+                    {place.category}{place.cuisine ? ` · ${place.cuisine}` : ''}
+                  </div>
+                </div>
+                <span className="text-[10px] font-mono text-black/50 shrink-0">
+                  {place.source?.includes('Overpass') ? 'OSM Live' : 'Live'}
+                </span>
+              </div>
+            ))}
+            {(!placesData?.places || placesData.places.length === 0) && (
+              <p className="text-xs font-mono text-black/50 py-4 text-center">
+                {loading ? 'Querying live landmarks...' : 'No live landmarks returned for this area yet.'}
+              </p>
+            )}
+          </div>
+        </div>
+
+        <div className="bg-white border border-hairline rounded-2xl p-6 shadow-xs space-y-4">
+          <div className="flex items-center justify-between pb-3 border-b border-hairline">
+            <div className="flex items-center gap-2">
+              <Globe className="w-4 h-4 text-black" />
+              <span className="caption-mono font-bold text-black">REAL-TIME TRAVEL SCRAPER</span>
+            </div>
+            <span className="text-[10px] font-mono text-black/55">Jina Reader + HTML</span>
+          </div>
+
+          <form onSubmit={(e) => handleScrapeUrl(e)} className="flex flex-wrap gap-2">
+            <input
+              type="url"
+              placeholder="https://en.wikivoyage.org/wiki/Jaipur"
+              value={scrapeUrl}
+              onChange={(e) => setScrapeUrl(e.target.value)}
+              className="field-input text-xs flex-1 min-w-[200px]"
+              required
+            />
+            <button type="submit" disabled={scraping} className="btn-primary text-xs py-2 px-4">
+              {scraping ? 'Scraping...' : 'Scrape Live'}
+            </button>
+          </form>
+
+          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            <span className="font-mono text-black/50">Quick fill:</span>
+            <button
+              type="button"
+              onClick={() => handleScrapeUrl(null, `https://en.wikivoyage.org/wiki/${encodeURIComponent(tripCtx.cityName || 'Goa')}`)}
+              className="btn-secondary text-[11px] py-1 px-2.5"
+            >
+              Wikivoyage ({tripCtx.cityName})
+            </button>
+            {placesData?.guide_url && (
+              <button
+                type="button"
+                onClick={() => handleScrapeUrl(null, placesData.guide_url)}
+                className="btn-secondary text-[11px] py-1 px-2.5"
+              >
+                Wikipedia ({placesData.city})
+              </button>
+            )}
+          </div>
+
+          {scrapeResult && (
+            <div className="rounded-xl border border-hairline bg-surface-soft p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <strong className="truncate">{scrapeResult.title || scrapeResult.url}</strong>
+                <span className="text-[10px] font-mono text-black/55 shrink-0">{scrapeResult.source}</span>
+              </div>
+              {scrapeResult.error ? (
+                <p className="text-xs text-rose-700">{scrapeResult.error}</p>
+              ) : (
+                <pre className="text-[11px] font-mono text-black/75 whitespace-pre-wrap max-h-48 overflow-y-auto bg-white rounded-lg p-2.5 border border-hairline">
+                  {scrapeResult.excerpt}
+                </pre>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>

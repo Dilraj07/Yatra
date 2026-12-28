@@ -618,9 +618,12 @@ def respond_invitation(invitation_id: int, user_id: int, action: str, *, invite_
                 cur.execute("SELECT trip_id, kind FROM chat_conversation WHERE conversation_id = %s", (inv["conversation_id"],))
                 conv = cur.fetchone()
                 if conv and conv.get("trip_id") and conv.get("kind") == "TRIP_GROUP":
+                    cur.execute("SELECT home_city FROM app_user WHERE user_id = %s", (user_id,))
+                    u = cur.fetchone()
                     cur.execute(
-                        "INSERT INTO trip_member (trip_id, user_id, role) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
-                        (conv["trip_id"], user_id, "MEMBER"),
+                        "INSERT INTO trip_member (trip_id, user_id, role, budget_ceiling, joining_city) "
+                        "VALUES (%s, %s, %s, 25000.00, %s) ON CONFLICT DO NOTHING",
+                        (conv["trip_id"], user_id, "MEMBER", (u or {}).get("home_city") or "Bengaluru"),
                     )
             conn.commit()
             return updated

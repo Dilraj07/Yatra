@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { Check, Vote, X } from 'lucide-react';
+import React, { useState } from 'react';
+import { Check, Vote } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import TripContextBar from './TripContextBar';
 import { formatTripWindow } from '../utils/tripUtils';
@@ -17,17 +17,12 @@ export default function VotingSection({
   notify,
 }) {
   const [viewMode, setViewMode] = useState('active');
-  const [voterOverride, setVoterOverride] = useState('');
-
-  useEffect(() => {
-    setVoterOverride('');
-  }, [activeTripId]);
 
   async function handleVote(proposalId, choice) {
     try {
       await apiRequest(`/api/voting/proposals/${proposalId}/vote`, {
         method: 'POST',
-        body: JSON.stringify({ choice, user_id: voterOverride ? Number(voterOverride) : null }),
+        body: JSON.stringify({ choice }),
       });
       notify('success', `Recorded "${choice}" vote.`);
       if (onRefresh) onRefresh(activeTripId);
@@ -53,22 +48,10 @@ export default function VotingSection({
           <h2 className="display-lg">Group Approvals</h2>
           <p className="text-xs text-ink/70 mt-1">Vote together before confirming a trip plan.</p>
         </div>
-        {tripDetail?.members?.length > 0 && (
-          <div className="bg-canvas border border-hairline rounded-md p-2.5 min-w-[220px]">
-            <label className="caption-mono block mb-1">VOTE AS</label>
-            <select
-              aria-label="Vote as"
-              className="field-input py-1.5 text-sm"
-              value={voterOverride}
-              onChange={(e) => setVoterOverride(e.target.value)}
-            >
-              <option value="">You (Signed-in User)</option>
-              {tripDetail.members.map((m) => (
-                <option key={m.user_id} value={m.user_id}>
-                  {m.full_name}
-                </option>
-              ))}
-            </select>
+        {currentUser?.full_name && (
+          <div className="bg-canvas border border-hairline rounded-md px-3 py-2 text-xs">
+            <span className="caption-mono block">VOTING AS</span>
+            <span className="font-semibold text-black">{currentUser.full_name}</span>
           </div>
         )}
       </div>
@@ -135,15 +118,14 @@ export default function VotingSection({
 
             <div className="rounded-md bg-surface-soft p-3.5 flex items-center justify-between">
               <div className="font-bold text-lg">
-                {prop.approve_count} / {prop.member_count || prop.required_votes} members accepted
+                {prop.approve_count} / {prop.required_votes || prop.member_count} needed ({prop.quorum_pct}% quorum)
               </div>
-              {prop.approve_count >= (prop.member_count || prop.required_votes) &&
-              !(prop.votes || []).some((v) => v.choice === 'REJECT') ? (
+              {prop.quorum_met && !(prop.votes || []).some((v) => v.choice === 'REJECT') ? (
                 <span className="inline-flex items-center gap-1 text-sm font-medium text-semantic-success">
-                  <Check className="w-4 h-4" /> All Accepted
+                  <Check className="w-4 h-4" /> Quorum Met
                 </span>
               ) : (
-                <span className="caption-mono">ALL MEMBERS NEEDED</span>
+                <span className="caption-mono">WAITING FOR QUORUM</span>
               )}
             </div>
 

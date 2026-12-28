@@ -58,7 +58,11 @@ def _require_member(trip_id: int, actor_user_id: int | None) -> dict[str, Any]:
 
 
 def add_member(trip_id: int, payload: MemberAdd, actor_user_id: int | None = None) -> dict[str, Any]:
-    _require_member(trip_id, actor_user_id)
+    detail = _require_member(trip_id, actor_user_id)
+    if actor_user_id is not None and payload.role == "ORGANIZER":
+        org_id = int(detail.get("trip", {}).get("organizer_id") or 0)
+        if org_id != int(actor_user_id):
+            raise DomainError("Only the trip organizer can add another organizer.")
     return trip_repo.add_member(
         trip_id=trip_id,
         user_id=payload.user_id,
@@ -80,7 +84,11 @@ def remove_member(trip_id: int, user_id: int, actor_user_id: int | None = None) 
 
 
 def add_constraint(trip_id: int, payload: ConstraintAdd, actor_user_id: int | None = None) -> dict[str, Any]:
-    _require_member(trip_id, actor_user_id)
+    detail = _require_member(trip_id, actor_user_id)
+    if actor_user_id is not None:
+        org_id = int(detail.get("trip", {}).get("organizer_id") or 0)
+        if int(payload.user_id) != int(actor_user_id) and org_id != int(actor_user_id):
+            raise DomainError("You can only set constraints for yourself unless you are the trip organizer.")
     return trip_repo.add_constraint(
         trip_id=trip_id,
         user_id=payload.user_id,

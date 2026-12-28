@@ -18,11 +18,38 @@ export default function ExpensesSection({
   const [viewMode, setViewMode] = useState('active');
   const [description, setDescription] = useState('');
   const [amount, setAmount] = useState('');
+  const [currency, setCurrency] = useState('INR');
+  const [fxRate, setFxRate] = useState(1.0);
+  const [fxStatus, setFxStatus] = useState('');
   const [payerId, setPayerId] = useState('');
 
   useEffect(() => {
     setPayerId('');
   }, [activeTripId]);
+
+  useEffect(() => {
+    if (currency === 'INR') {
+      setFxRate(1.0);
+      setFxStatus('');
+      return;
+    }
+    let cancelled = false;
+    setFxStatus(`Fetching ${currency} -> INR...`);
+    apiRequest(`/api/radar/fx?currency=${encodeURIComponent(currency)}`)
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.available && res.fx_to_inr) {
+          setFxRate(Number(res.fx_to_inr));
+          setFxStatus(`1 ${currency} = ₹${res.fx_to_inr} (${res.source || 'ECB'})`);
+        } else {
+          setFxStatus(`Could not load ${currency} rate; enter manual rate or use INR.`);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setFxStatus(`Could not load ${currency} rate.`);
+      });
+    return () => { cancelled = true; };
+  }, [currency]);
 
   async function handleAdd(e) {
     e.preventDefault();
@@ -36,12 +63,13 @@ export default function ExpensesSection({
           payer_id: pid,
           description,
           amount: Number(amount),
-          currency: 'INR',
-          fx_to_inr: 1.0,
+          currency,
+          fx_to_inr: Number(fxRate) || 1.0,
           rule: 'EQUAL',
         }),
       });
       setDescription('');
+      setAmount('');
       notify('success', 'Balanced double-entry expense posted.');
       onRefresh(activeTripId);
     } catch (err) {
@@ -152,7 +180,24 @@ export default function ExpensesSection({
           <span className="caption-mono">ADD EXPENSE</span>
           <form onSubmit={handleAdd} className="space-y-3">
             <input className="field-input" placeholder="Description" value={description} onChange={(e) => setDescription(e.target.value)} required />
-            <input className="field-input" type="number" step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} required />
+            <div className="grid grid-cols-3 gap-2">
+              <input className="field-input col-span-2" type="number" step="0.01" placeholder="Amount" value={amount} onChange={(e) => setAmount(e.target.value)} required />
+              <select aria-label="Currency" className="field-input" value={currency} onChange={(e) => setCurrency(e.target.value)}>
+                <option value="INR">INR</option>
+                <option value="USD">USD</option>
+                <option value="EUR">EUR</option>
+                <option value="GBP">GBP</option>
+                <option value="AED">AED</option>
+                <option value="SGD">SGD</option>
+                <option value="THB">THB</option>
+                <option value="JPY">JPY</option>
+              </select>
+            </div>
+            {fxStatus && (
+              <div className="text-[11px] font-mono text-black/70 bg-surface-soft px-2.5 py-1.5 rounded-md border border-hairline">
+                {fxStatus}
+              </div>
+            )}
             <select className="field-input" value={payerId || tripDetail?.members?.[0]?.user_id || ''} onChange={(e) => setPayerId(e.target.value)}>
               {(tripDetail?.members || []).map((m) => <option key={m.user_id} value={m.user_id}>Paid by {m.full_name}</option>)}
             </select>

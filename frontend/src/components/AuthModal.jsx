@@ -117,7 +117,7 @@ function ClerkAuthTab({
           onClick={onSwitchDemo}
           className="text-xs text-sky-700 hover:underline font-medium"
         >
-          Or sign in with email / Quick Accounts
+          Or sign in with email &amp; password
         </button>
       </div>
     </div>
@@ -137,9 +137,10 @@ export default function AuthModal({
   const [activeTab, setActiveTab] = useState(hasClerk ? 'clerk' : 'demo'); // 'clerk' | 'demo'
 
   // Demo account states
+  const showQuickAccounts = import.meta.env.DEV || import.meta.env.VITE_SHOW_QUICK_LOGIN === 'true';
   const [demoMode, setDemoMode] = useState('login');
-  const [email, setEmail] = useState('dilraj@yatra.local');
-  const [password, setPassword] = useState('yatra123');
+  const [email, setEmail] = useState(showQuickAccounts ? 'dilraj@yatra.local' : '');
+  const [password, setPassword] = useState(showQuickAccounts ? 'yatra123' : '');
   const [fullName, setFullName] = useState('');
   const [homeCity, setHomeCity] = useState('Bengaluru');
   const [error, setError] = useState('');
@@ -224,7 +225,7 @@ export default function AuthModal({
                   : 'text-black/60 hover:text-black'
               }`}
             >
-              Quick Accounts
+              {showQuickAccounts ? 'Quick / Email' : 'Email'}
             </button>
           </div>
         )}
@@ -243,41 +244,43 @@ export default function AuthModal({
           </div>
         )}
 
-        {/* TAB 2: Demo & Local Accounts */}
+        {/* TAB 2: Email & Dev Quick Accounts */}
         {(!hasClerk || activeTab === 'demo') && (
           <div className="space-y-5">
-            {/* 1-Click Fast Logins */}
-            <div>
-              <span className="caption-mono block mb-2 text-black/60">QUICK SIGN IN</span>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {[
-                  { name: 'Dilraj Singh', role: 'Organizer', email: 'dilraj@yatra.local' },
-                  { name: 'Arya Wadhwa', role: 'Traveler', email: 'arya@yatra.local' },
-                  { name: 'Aarush Luthra', role: 'Traveler', email: 'aarush@yatra.local' },
-                  { name: 'ASI Tickets', role: 'Ticket Desk', email: 'operator@asi.gov.in' },
-                ].map((acc) => (
-                  <button
-                    key={acc.email}
-                    type="button"
-                    disabled={loading}
-                    onClick={() => handleQuickLogin(acc.email)}
-                    className="p-3 text-left rounded-xl border border-hairline bg-surface-soft hover:bg-hairline hover:border-black/30 transition-all flex flex-col justify-between group"
-                  >
-                    <div>
-                      <span className="text-xs font-bold text-black block group-hover:text-black">
-                        {acc.name}
+            {/* 1-Click Fast Logins (dev only) */}
+            {showQuickAccounts && (
+              <div>
+                <span className="caption-mono block mb-2 text-black/60">QUICK SIGN IN (DEV)</span>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {[
+                    { name: 'Dilraj Singh', role: 'Organizer', email: 'dilraj@yatra.local' },
+                    { name: 'Arya Wadhwa', role: 'Traveler', email: 'arya@yatra.local' },
+                    { name: 'Aarush Luthra', role: 'Traveler', email: 'aarush@yatra.local' },
+                    { name: 'ASI Tickets', role: 'Ticket Desk', email: 'operator@asi.gov.in' },
+                  ].map((acc) => (
+                    <button
+                      key={acc.email}
+                      type="button"
+                      disabled={loading}
+                      onClick={() => handleQuickLogin(acc.email)}
+                      className="p-3 text-left rounded-xl border border-hairline bg-surface-soft hover:bg-hairline hover:border-black/30 transition-all flex flex-col justify-between group"
+                    >
+                      <div>
+                        <span className="text-xs font-bold text-black block group-hover:text-black">
+                          {acc.name}
+                        </span>
+                        <span className="text-[10px] text-black/50 block font-mono">
+                          {acc.role}
+                        </span>
+                      </div>
+                      <span className="text-[10px] text-sky-700 font-mono mt-1.5 truncate">
+                        {acc.email}
                       </span>
-                      <span className="text-[10px] text-black/50 block font-mono">
-                        {acc.role}
-                      </span>
-                    </div>
-                    <span className="text-[10px] text-sky-700 font-mono mt-1.5 truncate">
-                      {acc.email}
-                    </span>
-                  </button>
-                ))}
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
+            )}
 
             {/* Direct Form Fallback */}
             <div className="pt-3 border-t border-hairline space-y-3">

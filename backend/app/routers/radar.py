@@ -2,9 +2,13 @@ import logging
 import time
 from typing import Any
 import httpx
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel, Field
 
 from app.core.config import settings
+from app.core.exceptions import DomainError
+from app.core.security import get_current_user
+from app.services.live_scraper import fetch_live_city_places, fetch_live_fx_to_inr, scrape_travel_url
 
 logger = logging.getLogger("yatra.radar")
 
@@ -45,90 +49,59 @@ DESTINATIONS = {
         "lat": 26.9124,
         "lon": 75.7873,
         "bbox": (26.5, 75.3, 27.3, 76.2),
-        "typical_hotels": [
-            {"name": "Rambagh Palace", "locality": "Bhawani Singh Rd, Jaipur", "stars": 5, "est_cost_inr": 26000, "lat": 26.8982, "lon": 75.8082},
-            {"name": "ITC Rajputana", "locality": "Palace Rd, Jaipur", "stars": 5, "est_cost_inr": 8800, "lat": 26.9195, "lon": 75.7924},
-            {"name": "Zostel Jaipur", "locality": "MI Rd, Jaipur", "stars": 3, "est_cost_inr": 1400, "lat": 26.9175, "lon": 75.8180},
-        ],
     },
     "mumbai": {
         "name": "Mumbai",
         "lat": 19.0760,
         "lon": 72.8777,
         "bbox": (18.8, 72.7, 19.4, 73.1),
-        "typical_hotels": [
-            {"name": "The Taj Mahal Palace", "locality": "Colaba, Mumbai", "stars": 5, "est_cost_inr": 22000, "lat": 18.9217, "lon": 72.8332},
-            {"name": "Trident Nariman Point", "locality": "Marine Drive, Mumbai", "stars": 5, "est_cost_inr": 14000, "lat": 18.9277, "lon": 72.8213},
-        ],
     },
     "hampi": {
         "name": "Hampi",
         "lat": 15.3350,
         "lon": 76.4600,
         "bbox": (15.1, 76.2, 15.5, 76.7),
-        "typical_hotels": [
-            {"name": "Evolve Back Kamalapura Palace", "locality": "Kamalapura, Hampi", "stars": 5, "est_cost_inr": 18500, "lat": 15.2980, "lon": 76.4730},
-            {"name": "Heritage Resort Hampi", "locality": "Hospet Rd, Hampi", "stars": 4, "est_cost_inr": 5200, "lat": 15.2910, "lon": 76.4180},
-        ],
     },
     "udaipur": {
         "name": "Udaipur",
         "lat": 24.5854,
         "lon": 73.7125,
         "bbox": (24.3, 73.4, 24.9, 74.0),
-        "typical_hotels": [
-            {"name": "Taj Lake Palace", "locality": "Pichola, Udaipur", "stars": 5, "est_cost_inr": 32000, "lat": 24.5754, "lon": 73.6800},
-            {"name": "Trident Udaipur", "locality": "Haridasji Ki Magri, Udaipur", "stars": 5, "est_cost_inr": 10500, "lat": 24.5740, "lon": 73.6660},
-        ],
     },
     "kochi": {
         "name": "Kochi",
         "lat": 9.9312,
         "lon": 76.2673,
         "bbox": (9.7, 76.1, 10.2, 76.5),
-        "typical_hotels": [
-            {"name": "Brunton Boatyard", "locality": "Fort Kochi, Kochi", "stars": 5, "est_cost_inr": 11500, "lat": 9.9682, "lon": 76.2450},
-            {"name": "Grand Hyatt Kochi Bolgatty", "locality": "Bolgatty Island, Kochi", "stars": 5, "est_cost_inr": 12500, "lat": 9.9922, "lon": 76.2690},
-        ],
     },
     "manali": {
         "name": "Manali",
         "lat": 32.2432,
         "lon": 77.1892,
         "bbox": (32.0, 76.9, 32.5, 77.4),
-        "typical_hotels": [
-            {"name": "Span Resort and Spa", "locality": "Kullu Manali Hwy, Manali", "stars": 5, "est_cost_inr": 9800, "lat": 32.1422, "lon": 77.1755},
-            {"name": "The Himalayan", "locality": "Hadimba Rd, Manali", "stars": 4, "est_cost_inr": 6400, "lat": 32.2410, "lon": 77.1835},
-        ],
     },
     "varanasi": {
         "name": "Varanasi",
         "lat": 25.3176,
         "lon": 82.9739,
         "bbox": (25.1, 82.8, 25.5, 83.2),
-        "typical_hotels": [
-            {"name": "BrijRama Palace", "locality": "Darbhanga Ghat, Varanasi", "stars": 5, "est_cost_inr": 18000, "lat": 25.3068, "lon": 83.0103},
-            {"name": "Taj Ganges Varanasi", "locality": "Nadesar Palace Grounds", "stars": 5, "est_cost_inr": 11000, "lat": 25.3324, "lon": 82.9896},
-        ],
     },
     "hyderabad": {
         "name": "Hyderabad",
         "lat": 17.3850,
         "lon": 78.4867,
         "bbox": (17.1, 78.2, 17.7, 78.8),
-        "typical_hotels": [
-            {"name": "Taj Falaknuma Palace", "locality": "Engine Bowli, Hyderabad", "stars": 5, "est_cost_inr": 29000, "lat": 17.3314, "lon": 78.4675},
-        ],
     },
     "chennai": {
         "name": "Chennai",
         "lat": 13.0827,
         "lon": 80.2707,
         "bbox": (12.8, 80.0, 13.3, 80.5),
-        "typical_hotels": [
-            {"name": "ITC Grand Chola", "locality": "Guindy, Chennai", "stars": 5, "est_cost_inr": 12000, "lat": 13.0108, "lon": 80.2206},
-        ],
     },
+}
+
+DEFAULT_DEST: dict[str, Any] = {
+    **DESTINATIONS["goa"],
 }
 
 
@@ -166,7 +139,6 @@ def _resolve_destination(city: str) -> dict[str, Any]:
                         "lat": lat,
                         "lon": lon,
                         "bbox": (round(lat - 0.5, 3), round(lon - 0.5, 3), round(lat + 0.5, 3), round(lon + 0.5, 3)),
-                        "typical_hotels": [],
                     }
                     _set_cached(cache_key, resolved)
                     return resolved
@@ -178,7 +150,6 @@ def _resolve_destination(city: str) -> dict[str, Any]:
         "lat": DEFAULT_DEST["lat"],
         "lon": DEFAULT_DEST["lon"],
         "bbox": DEFAULT_DEST["bbox"],
-        "typical_hotels": DEFAULT_DEST["typical_hotels"],
     }
 
 
@@ -563,4 +534,40 @@ def get_live_hotel_prices(
     }
     _CACHE[cache_key] = (time.time() + 585.0, result)  # 10-min TTL for hotel rates
     return result
+
+
+class ScrapeUrlRequest(BaseModel):
+    url: str = Field(min_length=8, max_length=500)
+
+
+@router.get("/places")
+def get_live_places(
+    city: str = Query("Goa", min_length=1, max_length=80),
+    limit: int = Query(8, ge=1, le=20),
+):
+    dest = _resolve_destination(city)
+    return fetch_live_city_places(
+        dest["name"],
+        lat=dest.get("lat"),
+        lon=dest.get("lon"),
+        limit=limit,
+    )
+
+
+@router.get("/fx")
+def get_live_fx_rate(
+    currency: str = Query("INR", min_length=3, max_length=6),
+):
+    return fetch_live_fx_to_inr(currency)
+
+
+@router.post("/scrape")
+def scrape_live_travel_page(
+    payload: ScrapeUrlRequest,
+    _user: dict[str, Any] = Depends(get_current_user),
+):
+    try:
+        return scrape_travel_url(payload.url)
+    except ValueError as exc:
+        raise DomainError(str(exc), status_code=400, error_code="INVALID_URL") from exc
 

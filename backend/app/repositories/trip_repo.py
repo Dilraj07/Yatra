@@ -1,26 +1,13 @@
 import json
+import logging
 from datetime import date, timedelta
 from typing import Any
 
+import psycopg
+
 from app.core.db import get_pg_conn
 
-_FALLBACK_TRIP = {
-    "trip_id": 1,
-    "organizer_id": 1,
-    "organizer_name": "Dilraj Singh",
-    "title": "Goa & Hampi Winter Heritage 2026",
-    "start_date": "2026-12-18",
-    "end_date": "2026-12-22",
-    "quorum_pct": 60,
-    "status": "PROPOSED",
-    "created_at": "2026-11-20T10:00:00Z",
-}
-
-_LIVE_MEMBERS_STORE: list[dict[str, Any]] = [
-    {"trip_id": 1, "user_id": 1, "full_name": "Dilraj Singh", "email": "dilraj@yatra.local", "role": "ORGANIZER", "budget_ceiling": 25000.0, "joining_city": "Bengaluru", "joined_at": "2026-11-20T10:00:00Z"},
-    {"trip_id": 1, "user_id": 2, "full_name": "Arya Wadhwa", "email": "arya@yatra.local", "role": "MEMBER", "budget_ceiling": 25000.0, "joining_city": "Delhi", "joined_at": "2026-11-20T10:05:00Z"},
-    {"trip_id": 1, "user_id": 3, "full_name": "Aarush Luthra", "email": "aarush@yatra.local", "role": "MEMBER", "budget_ceiling": 25000.0, "joining_city": "Mumbai", "joined_at": "2026-11-20T10:10:00Z"},
-]
+logger = logging.getLogger("yatra.trip_repo")
 
 
 def list_trips(user_id: int) -> list[dict[str, Any]]:
@@ -116,60 +103,31 @@ def get_trip(trip_id: int) -> dict[str, Any] | None:
 
 
 def add_member(trip_id: int, user_id: int, role: str, budget_ceiling: float, joining_city: str) -> dict[str, Any]:
-    try:
-        with get_pg_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO trip_member (trip_id, user_id, role, budget_ceiling, joining_city) "
-                    "VALUES (%s, %s, %s, %s, %s) RETURNING *",
-                    (trip_id, user_id, role, budget_ceiling, joining_city),
-                )
-                row = cur.fetchone()
-                conn.commit()
-                return row
-    except Exception:
-        from app.repositories.user_repo import list_users
-        users = list_users()
-        user_match = next((u for u in users if u["user_id"] == user_id), None)
-        full_name = user_match["full_name"] if user_match else f"Traveler #{user_id}"
-        email = user_match["email"] if user_match else f"user_{user_id}@yatra.local"
-
-        existing = next((m for m in _LIVE_MEMBERS_STORE if m["user_id"] == user_id), None)
-        if existing:
-            return existing
-
-        new_row = {
-            "trip_id": trip_id,
-            "user_id": user_id,
-            "full_name": full_name,
-            "email": email,
-            "role": role,
-            "budget_ceiling": float(budget_ceiling),
-            "joining_city": joining_city,
-            "joined_at": "2026-11-23T12:00:00Z",
-        }
-        _LIVE_MEMBERS_STORE.append(new_row)
-        return new_row
+    with get_pg_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO trip_member (trip_id, user_id, role, budget_ceiling, joining_city) "
+                "VALUES (%s, %s, %s, %s, %s) RETURNING *",
+                (trip_id, user_id, role, budget_ceiling, joining_city),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            return row
 
 
 def remove_member(trip_id: int, user_id: int) -> bool:
-    try:
-        with get_pg_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "DELETE FROM trip_member WHERE trip_id = %s AND user_id = %s",
-                    (trip_id, user_id),
-                )
-                cur.execute(
-                    "DELETE FROM member_constraint WHERE trip_id = %s AND user_id = %s",
-                    (trip_id, user_id),
-                )
-                conn.commit()
-                return True
-    except Exception:
-        global _LIVE_MEMBERS_STORE
-        _LIVE_MEMBERS_STORE = [m for m in _LIVE_MEMBERS_STORE if m["user_id"] != user_id]
-        return True
+    with get_pg_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM trip_member WHERE trip_id = %s AND user_id = %s",
+                (trip_id, user_id),
+            )
+            cur.execute(
+                "DELETE FROM member_constraint WHERE trip_id = %s AND user_id = %s",
+                (trip_id, user_id),
+            )
+            conn.commit()
+            return True
 
 
 
@@ -304,7 +262,8 @@ def get_grouped_overview(actor_user_id: int) -> list[dict[str, Any]]:
 
                 # 2. Proposals + vote tallies per trip
                 cur.execute(
-                    "SELECT p.proposal_id, p.trip_id, p.itinerary_id, p.closed, i.version AS itinerary_version, "
+                    "SELECT p.proposal_id, p.trip_id, p.itinerary_id, (p.status <> 'OPEN') AS closed, "
+                    "p.status, i.version AS itinerary_version, "
                     "i.summary AS itinerary_summary, i.status AS itinerary_status, "
                     "COUNT(*) FILTER (WHERE v.choice = 'APPROVE') AS approve_count, "
                     "COUNT(*) FILTER (WHERE v.choice = 'REJECT') AS reject_count "
@@ -392,7 +351,7 @@ def get_grouped_overview(actor_user_id: int) -> list[dict[str, Any]]:
                                 bucket["total_refunded_inr"] = round(
                                     bucket["total_refunded_inr"] + float(row["amount_inr"]), 2
                                 )
-    except Exception:
-        pass
+    except (RuntimeError, psycopg.OperationalError) as exc:
+        logger.warning("Grouped overview DB query skipped: %s", exc)
 
     return list(trip_map.values())

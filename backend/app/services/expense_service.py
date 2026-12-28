@@ -66,9 +66,37 @@ def record_expense(payload: ExpenseCreate) -> dict[str, Any]:
     entries: dict[int, Decimal] = {uid: Decimal("0.00") for uid in member_ids}
     entries[payload.payer_id] += total_inr
 
-    if payload.rule == "EXACT" and payload.exact_shares:
-        for uid, share in payload.exact_shares.items():
-            entries[int(uid)] -= Decimal(str(share)).quantize(Decimal("0.01"))
+    if payload.rule in ("EXACT", "SHARES", "PERCENTAGE"):
+        if not payload.exact_shares:
+            raise DomainError(f"exact_shares is required for the '{payload.rule}' split rule.")
+        member_set = set(member_ids)
+        parsed_shares: list[tuple[int, Decimal]] = []
+        for raw_uid, raw_val in payload.exact_shares.items():
+            uid = int(raw_uid)
+            if uid not in member_set:
+                raise DomainError(f"User {uid} is not a member of trip {payload.trip_id}.")
+            val = Decimal(str(raw_val))
+            if val < 0:
+                raise DomainError("Split shares cannot be negative.")
+            parsed_shares.append((uid, val))
+
+        if payload.rule == "EXACT":
+            for uid, share in parsed_shares:
+                entries[uid] -= share.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        else:
+            weight_sum = sum((v for _, v in parsed_shares), Decimal("0"))
+            if weight_sum <= 0:
+                raise DomainError(f"Total weight for '{payload.rule}' split must be positive.")
+            if payload.rule == "PERCENTAGE" and abs(weight_sum - Decimal("100")) > Decimal("0.05"):
+                raise DomainError("PERCENTAGE shares must sum to 100.")
+            allocated = Decimal("0.00")
+            for idx, (uid, weight) in enumerate(parsed_shares):
+                if idx == len(parsed_shares) - 1:
+                    share = total_inr - allocated
+                else:
+                    share = (total_inr * (weight / weight_sum)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                    allocated += share
+                entries[uid] -= share
     else:
         n = len(member_ids)
         base_share = (total_inr / Decimal(n)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)

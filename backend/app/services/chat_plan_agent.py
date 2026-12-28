@@ -1113,7 +1113,14 @@ def respond_to_plan_action(
             want_hold = hold_tickets if hold_tickets is not None else bool(payload.get("hold_tickets"))
             if want_hold and action.get("slot_id"):
                 seat_cnt = int(seats or payload.get("seats") or max(1, len(p_ids)))
-                created_hold = inventory_repo.create_hold(int(action["slot_id"]), seat_cnt, int(created_leg["leg_id"]))
+                try:
+                    created_hold = inventory_repo.create_hold(int(action["slot_id"]), seat_cnt, int(created_leg["leg_id"]))
+                except Exception:
+                    try:
+                        itinerary_repo.delete_leg(int(created_leg["leg_id"]))
+                    except Exception:
+                        pass
+                    raise
                 events.append(("hold_updated", {"conversation_id": conv_id, "trip_id": trip_id, "hold": created_hold}))
 
             updated_action = chat_plan_repo.update_plan_action(
@@ -1302,14 +1309,17 @@ def vote_plan_in_chat(
     full_prop = next((p for p in snapshot.get("proposals", []) if int(p["proposal_id"]) == int(proposal_id)), None)
     r = snapshot.get("readiness") or {}
     m_cnt = r.get("member_count", 1)
+    req_cnt = r.get("required_votes", m_cnt)
+    q_pct = r.get("quorum_pct", 100)
     app_cnt = r.get("approve_count", 0)
     rej_cnt = r.get("reject_count", 0)
+    q_met = bool(r.get("quorum_met"))
 
     voter_name = (member or {}).get("full_name") or "Member"
     status_line = (
-        "All members accepted — ready to click **Confirm Plan**!"
-        if r.get("all_members_accepted")
-        else (f"Blocked by {rej_cnt} rejection(s)" if rej_cnt > 0 else f"Waiting on {max(0, m_cnt - app_cnt)} more member(s)")
+        f"Quorum met ({q_pct}%) — ready to click **Confirm Plan**!"
+        if q_met
+        else (f"Blocked by {rej_cnt} rejection(s)" if rej_cnt > 0 else f"Waiting on {max(0, req_cnt - app_cnt)} more approval(s) ({app_cnt}/{req_cnt} needed)")
     )
     audit = chat_task_repo.create_agent_audit(
         conversation_id=conversation_id,
@@ -1320,14 +1330,14 @@ def vote_plan_in_chat(
         action_taken="VOTE_RECORDED",
         authorized_by_user_id=actor_user_id,
     )
-    # Only post a chat message when everyone accepted or someone rejected (avoid vote-spamming chat)
+    # Only post a chat message when quorum is met or someone rejected (avoid vote-spamming chat)
     agent_msg = None
-    if r.get("all_members_accepted") or choice == "REJECT":
+    if q_met or choice == "REJECT":
         agent_msg = _post_agent_message(
             conversation_id=conversation_id,
             body=(
                 f"**Vote Recorded · {voter_name}: {choice}**\n"
-                f"- Approvals: {app_cnt}/{m_cnt} members\n"
+                f"- Approvals: {app_cnt}/{m_cnt} members ({req_cnt} needed, {q_pct}% quorum)\n"
                 f"- Status: {status_line}"
             ),
             message_type="PLAN_SUMMARY",
@@ -1363,10 +1373,12 @@ def finalize_plan_in_chat(
         raise NotFoundError("No itinerary found for this trip.")
 
     r = snapshot.get("readiness") or {}
-    if not r.get("all_members_accepted"):
+    req_cnt = r.get("required_votes", r.get("member_count", 1))
+    q_pct = r.get("quorum_pct", 100)
+    if not r.get("quorum_met"):
         raise ConflictError(
-            f"All {r.get('member_count', 1)} group members must accept the plan before proceeding "
-            f"({r.get('approve_count', 0)}/{r.get('member_count', 1)} approved)."
+            f"Approval quorum not met: {r.get('approve_count', 0)}/{req_cnt} required votes "
+            f"({q_pct}% of {r.get('member_count', 1)} members), {r.get('reject_count', 0)} rejection(s)."
         )
 
     approved = voting_repo.approve_itinerary(int(target_itin_id))
@@ -1375,14 +1387,14 @@ def finalize_plan_in_chat(
         trigger_message_id=None,
         agent_mode=conv.get("agent_mode", "ACTIVE"),
         classification="GROUP_VOTE",
-        summary=f"Itinerary #{target_itin_id} approved unanimously ({r['approve_count']}/{r['member_count']}).",
+        summary=f"Itinerary #{target_itin_id} approved ({r['approve_count']}/{r['member_count']}, {q_pct}% quorum).",
         action_taken="ITINERARY_APPROVED",
         authorized_by_user_id=actor_user_id,
     )
     agent_msg = _post_agent_message(
         conversation_id=conversation_id,
         body=(
-            f"**Plan Approved · {r['approve_count']}/{r['member_count']} Accepted**\n"
+            f"**Plan Approved · {r['approve_count']}/{r['member_count']} ({q_pct}% Quorum Met)**\n"
             f"- Itinerary #{target_itin_id} is now APPROVED\n"
             f"- Next: Proceed to booking & payment"
         ),

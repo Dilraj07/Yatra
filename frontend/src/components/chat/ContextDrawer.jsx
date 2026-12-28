@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { chatApi } from '../../api/chatApi';
+import { apiUrl } from '../../api/client';
 
 const STATUS_STYLES = {
   PROPOSED: 'bg-block-lime text-black border-hairline',
@@ -89,9 +90,23 @@ export default function ContextDrawer({
   const [copiedCode, setCopiedCode] = useState('');
   const [inviteEmail, setInviteEmail] = useState('');
   const [sendingInvite, setSendingInvite] = useState(false);
+  const [emailInvitesEnabled, setEmailInvitesEnabled] = useState(false);
   const [summarizing, setSummarizing] = useState(false);
   const [planPrompt, setPlanPrompt] = useState('');
   const [planBusy, setPlanBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    fetch(apiUrl('/api/health'))
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (active && data) setEmailInvitesEnabled(Boolean(data.email_invites_configured));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (conversation) {
@@ -256,6 +271,10 @@ export default function ContextDrawer({
     }
   }
 
+  function buildInviteLink(code) {
+    return `${window.location.origin}/?invite=${encodeURIComponent(code)}`;
+  }
+
   async function handleGenerateInviteCode() {
     try {
       const res = await chatApi.createInvitation(conversation.conversation_id, {
@@ -265,11 +284,12 @@ export default function ContextDrawer({
       const code = res?.invitation?.invite_code;
       await onRefreshInvitations();
       if (code) {
-        await navigator.clipboard.writeText(code);
+        const link = buildInviteLink(code);
+        await navigator.clipboard.writeText(link);
         setCopiedCode(code);
         setTimeout(() => setCopiedCode(''), 2000);
       }
-      onSuccessNotice?.('Invite code copied.');
+      onSuccessNotice?.('Shareable invite link copied.');
     } catch (err) {
       onError?.(err.message);
     }
@@ -415,7 +435,7 @@ export default function ContextDrawer({
                         { label: 'Draft', ok: r.has_itinerary },
                         { label: `Spots (${r.leg_count || 0})`, ok: (r.leg_count || 0) > 0 },
                         { label: `Tickets (${r.active_holds_count || 0})`, ok: (r.active_holds_count || 0) > 0 },
-                        { label: `Votes (${r.approve_count || 0}/${r.member_count || 0})`, ok: r.all_members_accepted },
+                        { label: `Votes (${r.approve_count || 0}/${r.required_votes || r.member_count || 0})`, ok: Boolean(r.quorum_met ?? r.all_members_accepted) },
                       ].map((step) => (
                         <div
                           key={step.label}
@@ -613,7 +633,7 @@ export default function ContextDrawer({
                                 <ThumbsDown className="w-3 h-3" />
                                 <span>Reject</span>
                               </button>
-                              {r.all_members_accepted && (
+                              {(r.quorum_met ?? r.all_members_accepted) && (
                                 <button
                                   type="button"
                                   onClick={() => onFinalizePlan?.(itin.itinerary_id)}
@@ -1083,20 +1103,26 @@ export default function ContextDrawer({
                   </form>
                 )}
 
-                <form onSubmit={handleEmailInvite} className="flex items-center gap-2">
-                  <input
-                    type="email"
-                    aria-label="Invite by email"
-                    placeholder="teammate@example.com"
-                    value={inviteEmail}
-                    onChange={(event) => setInviteEmail(event.target.value)}
-                    required
-                    className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-white border border-hairline rounded-lg"
-                  />
-                  <button type="submit" disabled={sendingInvite || !inviteEmail.trim()} className="px-3 py-1.5 rounded-pill bg-black text-white text-xs font-semibold disabled:opacity-40 shrink-0">
-                    {sendingInvite ? 'Sending…' : 'Send invite'}
-                  </button>
-                </form>
+                {emailInvitesEnabled ? (
+                  <form onSubmit={handleEmailInvite} className="flex items-center gap-2">
+                    <input
+                      type="email"
+                      aria-label="Invite by email"
+                      placeholder="teammate@example.com"
+                      value={inviteEmail}
+                      onChange={(event) => setInviteEmail(event.target.value)}
+                      required
+                      className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-white border border-hairline rounded-lg"
+                    />
+                    <button type="submit" disabled={sendingInvite || !inviteEmail.trim()} className="px-3 py-1.5 rounded-pill bg-black text-white text-xs font-semibold disabled:opacity-40 shrink-0">
+                      {sendingInvite ? 'Sending…' : 'Send invite'}
+                    </button>
+                  </form>
+                ) : (
+                  <p className="text-[11px] text-black/60 leading-snug">
+                    Share an invite link below via WhatsApp, Discord, or email. Friends sign in and join automatically.
+                  </p>
+                )}
 
                 <button
                   type="button"
@@ -1106,12 +1132,12 @@ export default function ContextDrawer({
                   {copiedCode ? (
                     <>
                       <Check className="w-3.5 h-3.5 text-emerald-600" />
-                      <span>Copied Code: {copiedCode}</span>
+                      <span>Copied Link: {copiedCode}</span>
                     </>
                   ) : (
                     <>
                       <KeyRound className="w-3.5 h-3.5" />
-                      <span>Create & Copy Invite Code</span>
+                      <span>Create &amp; Copy Invite Link</span>
                     </>
                   )}
                 </button>
@@ -1132,14 +1158,14 @@ export default function ContextDrawer({
                               type="button"
                               onClick={async () => {
                                 try {
-                                  await navigator.clipboard.writeText(inv.invite_code);
-                                  onSuccessNotice?.('Invite code copied.');
+                                  await navigator.clipboard.writeText(buildInviteLink(inv.invite_code));
+                                  onSuccessNotice?.('Invite link copied.');
                                 } catch (err) {
-                                  onError?.(err.message || 'Could not copy the invite code.');
+                                  onError?.(err.message || 'Could not copy the invite link.');
                                 }
                               }}
                               className="text-black/60 hover:text-black"
-                              title="Copy"
+                              title="Copy invite link"
                             >
                               <Copy className="w-3 h-3" />
                             </button>
