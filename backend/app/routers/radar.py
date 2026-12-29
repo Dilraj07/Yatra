@@ -302,7 +302,7 @@ def get_live_flight_prices(
     }
     flights: list[dict[str, Any]] = []
     try:
-        with httpx.Client(timeout=10.0) as client:
+        with httpx.Client(timeout=25.0) as client:
             resp = client.get("https://serpapi.com/search.json", params=params)
             resp.raise_for_status()
             data = resp.json()
@@ -389,7 +389,7 @@ def get_live_hotel_prices(
     }
     hotels: list[dict[str, Any]] = []
     try:
-        with httpx.Client(timeout=12.0) as client:
+        with httpx.Client(timeout=25.0) as client:
             resp = client.get("https://serpapi.com/search.json", params=params)
             resp.raise_for_status()
             data = resp.json()

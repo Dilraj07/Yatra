@@ -1,6 +1,6 @@
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class ExpenseCreate(BaseModel):
@@ -14,3 +14,9 @@ class ExpenseCreate(BaseModel):
     rule: Literal["EQUAL", "EXACT", "SHARES", "PERCENTAGE"] = "EQUAL"
     exact_shares: Optional[dict[int, float]] = None
     test_unbalanced_ledger: bool = False
+
+    @model_validator(mode="after")
+    def _rupees_have_no_rate(self):
+        if self.currency.upper() == "INR":
+            self.fx_to_inr = 1.0
+        return self

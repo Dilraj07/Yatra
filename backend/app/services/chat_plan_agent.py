@@ -12,7 +12,7 @@ from typing import Any, Optional
 import psycopg
 
 from app.core.exceptions import ConflictError, DomainError, NotFoundError
-from app.core.timeutil import IST, at_ist, fmt_day, fmt_when, ist_today, parse_clock, parse_day
+from app.core.timeutil import IST, at_ist, fmt_day, fmt_when, ist_today, parse_clock
 from app.repositories import (
     chat_plan_repo,
     chat_repo,
@@ -90,14 +90,7 @@ def _find_day(text: str, snapshot: dict[str, Any]) -> Optional[date]:
     start, end = trip.get("start_date"), trip.get("end_date")
     if not start or not end:
         return None
-    m = re.search(r"\bday\s+(\d{1,2})\b", text.lower())
-    if m and 1 <= int(m[1]) <= (end - start).days + 1:
-        return start + timedelta(days=int(m[1]) - 1)
-    for n in range((end - start).days + 1):
-        day = start + timedelta(days=n)
-        if re.search(rf"\b(?:{day:%A}|{day:%a})\b", text, re.I):
-            return day
-    return None
+    return ai_planner.day_of_trip(text, start, end)
 
 
 _NOT_A_NAME = {
@@ -244,7 +237,7 @@ def _route(text: str, snapshot: dict[str, Any], history: str) -> dict[str, Any]:
         route["intent"] = "OTHER"
     if route["intent"] == "FINALIZE_APPROVAL" and rules != "FINALIZE_APPROVAL":
         route["intent"] = "PLAN_STATUS"
-    route["date"] = _find_day(text, snapshot) or (parse_day(route["date"]) if re.search(r"\d", text) else None)
+    route["date"] = _find_day(text, snapshot)  # "move dinner to 8 pm" names no day, so the day stays as it is
     route["start_time"] = _find_clock(text) or (parse_clock(route["start_time"]) if route["start_time"] and re.search(r"\d", text) else None)
     if route["start_time"] is None:
         route["start_time"] = next((c for w, c in (("sunset", time(16, 0)), ("evening", time(17, 0)), ("morning", time(9, 0))) if w in lower), None)
@@ -257,6 +250,14 @@ def _route(text: str, snapshot: dict[str, Any], history: str) -> dict[str, Any]:
         route["choice"] = "ABSTAIN" if "abstain" in lower else "APPROVE"
     by_id = next((l for l in legs if route["leg_id"] is not None and int(l["leg_id"]) == int(route["leg_id"])), None)
     route["leg"] = _match_leg(text, legs) or by_id
+    route["options"] = []
+    wanted = _name_words(text)
+    if not re.search(r"(?:\b(?:leg|step|item)\s*#?\s*|#)\d", lower) and not route["date"]:
+        scores = {int(l["leg_id"]): len(wanted & _name_words(l["title"])) for l in legs}
+        top = max(scores.values(), default=0)
+        tied = [l for l in legs if top and scores[int(l["leg_id"])] == top]
+        if len(tied) > 1:  # "remove the fort" with two forts: ask, don't guess
+            route["options"], route["leg"] = tied, None
     return route
 
 
@@ -572,12 +573,14 @@ def _do_add(turn: _Turn, route: dict[str, Any]) -> dict[str, Any]:
         raise DomainError("There is no plan to add to yet. Tell me the city first, for example: plan a trip to Udaipur.")
     leg = ai_planner.resolve_addition(ai_planner.load_context(turn.trip_id), turn.legs, turn.text)
     leg.pop("engine")
+    moved = leg.pop("moved", None)
     if leg.get("slot_id"):  # the model spotted a ticketed place that the name match missed
         found = next(p for p in inventory_repo.list_pois() if int(p["poi_id"]) == int(leg["poi_id"]))
         return _do_add(turn, {**route, "place": found["name"]})
     estimate = f"about {_inr(leg['est_cost_inr'])} (an estimate)" if leg["est_cost_inr"] else "no cost added"
     return turn.propose(
-        f"**Add Spot Proposal**\n- Place: {leg['title']}\n- Time: {fmt_when(leg['start'])} | {estimate}\n- No tickets needed or sold here",
+        f"**Add Spot Proposal**\n- Place: {leg['title']}\n- Time: {fmt_when(leg['start'])} | {estimate}\n"
+        + (f"- {moved}\n" if moved else "") + "- No tickets needed or sold here",
         action_type="ADD_SPOT", title=f"Add {leg['title'][:80]}", summary=f"{fmt_when(leg['start'])} · {estimate}",
         payload={
             "kind": leg["kind"], "title": leg["title"], "span_start": leg["start"].isoformat(), "span_end": leg["end"].isoformat(),
@@ -626,6 +629,9 @@ def _do_release(turn: _Turn) -> dict[str, Any]:
 def _need_leg(turn: _Turn, route: dict[str, Any]) -> dict[str, Any]:
     if not turn.legs:
         raise DomainError("There is no plan yet, so there is nothing to change.")
+    if route.get("options"):
+        choices = " or ".join(f"'{l['title']}' (say 'leg {l['seq']}')" for l in route["options"][:4])
+        raise DomainError(f"Which one do you mean: {choices}?")
     if not route["leg"]:
         items = ", ".join(f"{l['seq']}. {re.sub(r' — .*', '', l['title'])}" for l in turn.legs[:10])
         raise DomainError(f"I couldn't tell which item you mean. The plan has: {items}. You can say 'leg 3'.")
@@ -660,6 +666,11 @@ def _do_reschedule(turn: _Turn, route: dict[str, Any]) -> dict[str, Any]:
     if not trip["start_date"] <= start.date() <= trip["end_date"]:
         raise DomainError(f"{fmt_day(start)} is outside this trip ({_trip_dates_text(trip)}).")
     end = start + (leg["span_end"] - leg["span_start"])
+    people = {int(p["user_id"]) for p in leg["participants"]}
+    busy = next((l for l in turn.legs if l["leg_id"] != leg["leg_id"] and l["span_start"] < end and l["span_end"] > start
+                 and people & {int(p["user_id"]) for p in l["participants"]}), None)
+    if busy:
+        raise DomainError(f"{fmt_when(start)} clashes with '{busy['title']}'. Name another time, or move or remove that first.")
     return turn.propose(
         f"**Reschedule Proposal**\n- Spot: {leg['title']}\n- From {fmt_when(leg['span_start'])} to {fmt_when(start)}",
         action_type="RESCHEDULE_SPOT", title=f"Reschedule {leg['title'][:70]}", summary=f"{fmt_when(start)} to {end.astimezone(IST):%H:%M}",

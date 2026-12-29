@@ -7,6 +7,7 @@ import { CITY_CATALOG, inferTripContext, pickEditableItinerary } from '../utils/
 import { dayKey, fmtDateRange, fmtDay, fmtTime, inr, legLabel, legWhen } from '../utils/format';
 
 const query = (params) => new URLSearchParams(params).toString();
+const cheapestFirst = (list, price) => [...list].sort((a, b) => (Number(a[price]) || Infinity) - (Number(b[price]) || Infinity));
 // The fare service gives local times such as "2027-01-23 06:40".
 const fareTime = (value) => `${value.replace(' ', 'T')}:00+05:30`;
 
@@ -26,6 +27,7 @@ export default function LiveRadarSection({ activeTripId, tripDetail, itineraries
 
   const [origin, setOrigin] = useState(ctx.origins[0]?.city || '');
   const [fareDate, setFareDate] = useState(ctx.startDate);
+  const [goingHome, setGoingHome] = useState(false);
   const [fares, setFares] = useState(null);
   const [stay, setStay] = useState({ from: ctx.startDate, to: ctx.endDate });
   const [rates, setRates] = useState(null);
@@ -74,11 +76,12 @@ export default function LiveRadarSection({ activeTripId, tripDetail, itineraries
   async function addLeg(key, leg, message) {
     setBusy(key);
     try {
-      await apiRequest(`/api/itineraries/${editable.itinerary_id}/legs`, {
+      const saved = await apiRequest(`/api/itineraries/${editable.itinerary_id}/legs`, {
         method: 'POST',
-        body: JSON.stringify({ participant_ids: members.map((m) => m.user_id), ...leg }),
+        body: JSON.stringify({ participant_ids: members.map((m) => m.user_id), replace_estimate: true, ...leg }),
       });
-      notify('success', `${message} Added to Plan v${editable.version}.`);
+      const lost = saved?.dropped?.length ? ` No time was left for: ${saved.dropped.join(', ')}.` : '';
+      notify('success', `${message} It's in Plan v${editable.version} in place of the estimate.${lost}`);
       await onRefresh(activeTripId);
     } catch (err) {
       notify('error', err.message, err.pgDetail);
@@ -92,12 +95,12 @@ export default function LiveRadarSection({ activeTripId, tripDetail, itineraries
     const group = travellers.length ? travellers : members;
     addLeg(`fare-${i}`, {
       kind: 'FLIGHT',
-      title: `${f.airline} ${f.flight_number}, ${origin} to ${city}`.trim(),
+      title: `${f.airline} ${f.flight_number}, ${goingHome ? `${city} to ${origin}` : `${origin} to ${city}`}`.trim(),
       span_start: fareTime(f.departure_time),
       span_end: fareTime(f.arrival_time),
       est_cost_inr: Number(f.price_inr) * group.length,
       participant_ids: group.map((m) => m.user_id),
-      supplier_meta: { role: 'outbound', mode: 'FLIGHT', origin, destination: city, seats: group.length, airline: f.airline, flight_number: f.flight_number, price_source: 'live_fare' },
+      supplier_meta: { role: goingHome ? 'return' : 'outbound', mode: 'FLIGHT', origin: goingHome ? city : origin, destination: city, seats: group.length, airline: f.airline, flight_number: f.flight_number, price_source: 'live_fare' },
     }, `Flight for ${group.map((m) => m.full_name.split(' ')[0]).join(', ')}.`);
   }
 
@@ -184,15 +187,28 @@ export default function LiveRadarSection({ activeTripId, tripDetail, itineraries
         <>
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <section className="editorial-card space-y-4 min-w-0">
-              <h3 className="font-bold flex items-center gap-2"><Plane className="w-4 h-4" /> Flights to {city}</h3>
+              <h3 className="font-bold flex items-center gap-2"><Plane className="w-4 h-4" /> {goingHome ? 'Flights home from' : 'Flights to'} {city}</h3>
+              <div className="flex gap-2" role="group" aria-label="Direction">
+                {[[false, 'Going'], [true, 'Coming back']].map(([home, label]) => (
+                  <button
+                    key={label}
+                    type="button"
+                    aria-pressed={goingHome === home}
+                    onClick={() => { setGoingHome(home); setFareDate(home ? ctx.endDate : ctx.startDate); setFares(null); }}
+                    className={`text-xs px-3 py-1.5 rounded-pill border ${goingHome === home ? 'bg-black text-white border-black' : 'bg-white border-hairline hover:bg-surface-soft'}`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
               <form
                 className="flex flex-wrap items-end gap-2"
                 onSubmit={(e) => {
                   e.preventDefault();
-                  lookUp('fares', `/api/radar/flight-prices?${query({ origin: origin.trim(), destination: city, outbound_date: fareDate })}`, setFares);
+                  lookUp('fares', `/api/radar/flight-prices?${query({ origin: goingHome ? city : origin.trim(), destination: goingHome ? origin.trim() : city, outbound_date: fareDate })}`, setFares);
                 }}
               >
-                <label className="text-xs font-semibold flex-1 min-w-[8rem]">From
+                <label className="text-xs font-semibold flex-1 min-w-[8rem]">{goingHome ? 'To' : 'From'}
                   <input list="origin-cities" className="field-input mt-1 py-1.5 text-sm" placeholder="City" value={origin} onChange={(e) => setOrigin(e.target.value)} required />
                   <datalist id="origin-cities">{[...new Set([...origins, ...CITY_CATALOG.map((c) => c.name)])].map((c) => <option key={c} value={c} />)}</datalist>
                 </label>
@@ -204,15 +220,16 @@ export default function LiveRadarSection({ activeTripId, tripDetail, itineraries
               )}
               {fares && (
                 <div className="space-y-1">
-                  <p className="text-xs text-ink/65">{fares.origin} to {fares.destination}, {fmtDay(fares.outbound_date)}. Prices are per person.</p>
+                  {editable && fares.flights.length > 0 && <p className="text-xs text-ink/65">Adding one replaces the estimated journey in your plan.</p>}
+                  <p className="text-xs text-ink/65">{fares.origin} to {fares.destination}, {fmtDay(fares.outbound_date)}. Prices are per person, cheapest first.</p>
                   {fares.message && <p className="text-sm">{fares.message}</p>}
                   {!fares.message && !fares.flights.length && <p className="text-sm">No flights found for that day. Try another date or city.</p>}
-                  {fares.flights.slice(0, 6).map((f, i) => (
+                  {cheapestFirst(fares.flights, 'price_inr').slice(0, 8).map((f, i) => (
                     <div key={`${f.flight_number}-${i}`} className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline-soft py-2 text-sm">
                       <div>
                         <strong className="font-semibold">{f.airline}</strong> <span className="text-ink/60">{f.flight_number}</span>
                         <div className="text-xs text-ink/65">
-                          {f.departure_time ? `${fmtTime(fareTime(f.departure_time))} – ${fmtTime(fareTime(f.arrival_time))} · ` : ''}{f.stops === 0 ? 'direct' : `${f.stops} ${f.stops === 1 ? 'stop' : 'stops'}`}
+                          {f.departure_time ? `${fmtTime(fareTime(f.departure_time))} – ${fmtTime(fareTime(f.arrival_time))}${f.arrival_time.slice(0, 10) > f.departure_time.slice(0, 10) ? ' next day' : ''} · ` : ''}{f.stops === 0 ? 'direct' : `${f.stops} ${f.stops === 1 ? 'stop' : 'stops'}`}
                         </div>
                       </div>
                       <div className="flex items-center gap-2">
@@ -242,15 +259,15 @@ export default function LiveRadarSection({ activeTripId, tripDetail, itineraries
               </form>
               {rates && (
                 <div className="space-y-1">
-                  <p className="text-xs text-ink/65">{rates.city}, {fmtDateRange(rates.check_in_date, rates.check_out_date)}. Prices are per room, per night.</p>
+                  <p className="text-xs text-ink/65">{rates.city}, {fmtDateRange(rates.check_in_date, rates.check_out_date)}. Prices are per room, per night, cheapest first.</p>
                   {rates.message && <p className="text-sm">{rates.message}</p>}
                   {!rates.message && !rates.hotels.length && <p className="text-sm">No rooms found for those dates.</p>}
-                  {rates.hotels.slice(0, 6).map((h, i) => (
+                  {cheapestFirst(rates.hotels, 'price_per_night_inr').slice(0, 8).map((h, i) => (
                     <div key={`${h.name}-${i}`} className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline-soft py-2 text-sm">
                       <div className="min-w-0 flex-1">
                         <strong className="font-semibold">{h.name}</strong>
                         <div className="text-xs text-ink/65">
-                          {[h.hotel_class, h.rating && `rated ${h.rating} of 5`].filter(Boolean).join(' · ')}
+                          {[h.hotel_class, h.rating && `rated ${Number(h.rating).toFixed(1)} of 5`].filter(Boolean).join(' · ')}
                           {h.link?.startsWith('https://') && <> · <a href={h.link} target="_blank" rel="noreferrer" className="underline">website</a></>}
                         </div>
                       </div>

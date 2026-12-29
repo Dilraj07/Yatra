@@ -12,8 +12,8 @@ DESTINATIONS = {
     "goa": {
         "name": "Goa",
         "iata": "GOI",
-        "lat": 15.2993,
-        "lon": 74.1240,
+        "lat": 15.4989,  # Panaji, near the beaches; the middle of the state is hills
+        "lon": 73.8278,
         "bbox": (14.5, 73.5, 16.0, 74.5),
     },
     "agra": {

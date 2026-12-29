@@ -390,7 +390,8 @@ def get_grouped_overview(actor_user_id: int) -> list[dict[str, Any]]:
                 groups[int(row["trip_id"])][key].append(row)
         for row in conn.execute(
             "SELECT trip_id, COUNT(*) AS n, COALESCE(SUM(amount * fx_to_inr), 0)::float8 AS total "
-            "FROM expense WHERE trip_id = ANY(%s) GROUP BY trip_id",
+            # Money passed between members to settle up is not spending.
+            "FROM expense WHERE trip_id = ANY(%s) AND description !~ '^(Settlement payment \\(|Paid back )' GROUP BY trip_id",
             (trip_ids,),
         ).fetchall():
             groups[int(row["trip_id"])].update(expense_count=int(row["n"]), expense_total_inr=round(row["total"], 2))

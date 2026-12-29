@@ -96,6 +96,22 @@ def parse_prompt_days(text: str) -> int | None:
     return days if 1 <= days <= MAX_TRIP_DAYS else None
 
 
+def day_of_trip(text: str, start: date, end: date) -> date | None:
+    """The day a message names: a date, 'day 2', 'the last evening' or a weekday inside the trip. None if it names none."""
+    exact = parse_prompt_date(text)
+    if exact:
+        return exact
+    lower = text.lower()
+    m = re.search(r"\bday\s+(\d{1,2})\b", lower) or re.search(r"\b(\d{1,2})(?:st|nd|rd|th)\s+day\b", lower)
+    if m and 1 <= int(m[1]) <= (end - start).days + 1:
+        return start + timedelta(days=int(m[1]) - 1)
+    for words, day in (("first", start), ("second", start + timedelta(days=1)), ("third", start + timedelta(days=2)), ("last|final", end)):
+        if re.search(rf"\b(?:{words})\s+(?:day|morning|afternoon|evening|night)\b", lower) and day <= end:
+            return day
+    days = [start + timedelta(days=n) for n in range((end - start).days + 1)]
+    return next((d for d in days if re.search(rf"\b(?:{d:%A}|{d:%a})\b", text, re.I)), None)
+
+
 def extract_destination(prompt: str, fallback: str = "") -> str:
     lower = (prompt or "").lower()
     # "from X" names a starting point, never the destination.
@@ -228,6 +244,10 @@ _REQUEST_SCHEMA = llm.obj(
     include_hotel={"type": "boolean"},
     budget_inr=llm.nullable("number"),
     budget_scope=llm.enum("GROUP", "PER_PERSON", optional=True),
+    must_do={"type": "array", "items": llm.obj(
+        title={"type": "string"}, kind=llm.enum("ATTRACTION", "ACTIVITY"), day=llm.nullable("integer"), start_time=llm.nullable("string"),
+        duration_minutes={"type": "integer"}, cost_per_person_inr={"type": "number"},
+    )},
 )
 
 
@@ -243,6 +263,7 @@ def understand_request(prompt: str, ctx: dict[str, Any], history: str = "") -> t
         "include_hotel": _wants_hotel(text),
         "budget_inr": parse_prompt_budget(text),
         "budget_scope": "PER_PERSON" if PER_PERSON_WORDS.search(text) else "GROUP",
+        "must_do": [],
     }
     answer, engine = llm.complete_json(
         "You read a group's travel request and extract only what it says. Use null for anything not stated; never guess. "
@@ -251,7 +272,12 @@ def understand_request(prompt: str, ctx: dict[str, Any], history: str = "") -> t
         "destination: the one Indian city or region to visit, never the starting point. "
         "transport_mode: only if a way of travelling is named. start_date: YYYY-MM-DD only if a date is named; "
         "without a year, the next time it comes round. days: total days if a length is named (3 nights = 4 days). "
-        "include_hotel: false only if they say they need none or it is a day trip. budget_scope PER_PERSON only if said.",
+        "include_hotel: false only if they say they need none or it is a day trip. budget_scope PER_PERSON only if said. "
+        "must_do: every particular place, meal or activity they say they want in the plan, and nothing you add yourself; empty for general "
+        "tastes such as 'we love food' or for things they do not want. title: short, naming the place, e.g. 'Dinner at Thalassa'. "
+        "day: the day of the trip they give (1 is the first day, -1 the last day or last evening), else null. "
+        "start_time: HH:MM if they give a time or part of the day (morning 09:00, afternoon 14:00, evening 18:00, dinner 19:30), else null. "
+        "duration_minutes and cost_per_person_inr: realistic estimates.",
         f"Today: {ist_today()}\nTrip title: {trip['title']}\nTrip dates: {trip['start_date']} to {trip['end_date']}\n"
         f"Current plan: {(ctx['current'] or {}).get('summary') or 'none'}\n"
         + (f"Earlier messages:\n{history}\n" if history else "") + f"Request: {prompt}",
@@ -276,6 +302,8 @@ def understand_request(prompt: str, ctx: dict[str, Any], history: str = "") -> t
     if not ctx["current"]:
         asked["kind"] = "NEW"
     asked["include_hotel"] = rules["include_hotel"]
+    # Only wishes that use the group's own words count.
+    asked["must_do"] = [w for w in asked.get("must_do") or [] if _place_words(w["title"]) & _place_words(text)][:10]
     asked["destination"] = (asked["destination"] or "").strip() or None
     current_dest = plan_destination(ctx["current"])
     title_city = places.find_known_city(ctx["trip"]["title"])
@@ -401,13 +429,15 @@ def _choose_transport(
     return mode, options[mode]
 
 
-def _day_windows(first_day: date, last_day: date, arrival: datetime, has_return: bool) -> list[Window]:
-    """When the whole group is at the destination and free, day by day."""
+def _day_windows(first_day: date, last_day: date, arrival: datetime, has_return: bool, leaves: datetime | None = None) -> list[Window]:
+    """When the whole group is at the destination and free, day by day. `leaves`: when the first of them sets off home."""
     windows = []
     for n in range((last_day - first_day).days + 1):
         day = first_day + timedelta(days=n)
         opens = max(at_ist(day, DAY_OPENS), arrival + timedelta(minutes=30) if arrival.date() >= day else at_ist(day, DAY_OPENS))
         closes = at_ist(day, time(16, 30) if has_return and day == last_day else DAY_CLOSES)
+        if leaves:
+            closes = min(closes, leaves - timedelta(minutes=30))
         if closes - opens >= timedelta(hours=1):
             windows.append((opens, closes))
     return windows
@@ -420,6 +450,20 @@ def _next_fit(windows: list[Window], start: datetime, duration: timedelta) -> da
         if begin + duration <= closes:
             return begin
     return None
+
+
+def _without(windows: list[Window], legs: list[dict[str, Any]]) -> list[Window]:
+    """The free time that is left around these legs, with half an hour to get from one to the next."""
+    gap = timedelta(minutes=30)
+    for leg in legs:
+        cut = []
+        for opens, closes in windows:
+            if leg["end"] <= opens or leg["start"] >= closes:
+                cut.append((opens, closes))
+                continue
+            cut += [(a, b) for a, b in ((opens, leg["start"] - gap), (leg["end"] + gap, closes)) if b - a >= timedelta(hours=1)]
+        windows = cut
+    return windows
 
 
 # ---------------------------------------------------------------------------
@@ -464,7 +508,7 @@ def _ask_for_activities(
             if l["kind"] in ("ATTRACTION", "ACTIVITY")
         ) + "\n"
     if planned:
-        current += "Already planned on other days, do not repeat any of these places:\n" + "\n".join(f"- {t}" for t in planned) + "\n"
+        current += "Already in the plan, so do not add any of these again:\n" + "\n".join(f"- {t}" for t in planned) + "\n"
     answer, engine = llm.complete_json(
         f"You plan what a group of {n} does on a trip in India. Travel and hotel check-in are already booked in; plan only activities.\n"
         "Rules:\n"
@@ -481,7 +525,7 @@ def _ask_for_activities(
         f"Preferences:\n{chr(10).join(describe_preferences(ctx)) or 'none given'}\n"
         + (f"Budget left for activities{' and hotel' if needs_hotel else ''}: INR {max(0, budget_left):,.0f} for the whole group\n" if budget_left is not None else "")
         + current + f"Ticket slots:\n{chr(10).join(_slot_line(s) for s in slots) or 'none'}",
-        _plan_schema([f"{a.astimezone(IST):%Y-%m-%d}" for a, _ in windows]), name="trip_plan", timeout=40.0,
+        _plan_schema(list(dict.fromkeys(f"{a.astimezone(IST):%Y-%m-%d}" for a, _ in windows))), name="trip_plan", timeout=40.0,
     )
     if answer:
         answer["activities"] = [
@@ -506,14 +550,86 @@ def _place_words(title: str) -> set[str]:
     return set(re.findall(r"[a-z]{3,}", title.lower())) - {"visit", "explore", "the", "and", "tour", "lunch", "dinner", "circuit", "entry", "morning", "evening"}
 
 
+_COMMON_WORDS = {
+    "beach", "fort", "temple", "market", "lake", "museum", "palace", "garden", "park", "restaurant", "cafe", "food", "local", "with", "for",
+    "sunset", "sunrise", "view", "breakfast", "from", "old", "city", "house", "walk", "ride", "boat", "trip",
+}
+
+
+def _same_visit(a: str, b: str, destination: str) -> bool:
+    """Whether two titles name the same place or activity, judged by their distinctive words."""
+    ignore = _COMMON_WORDS | _place_words(destination)
+    one, two = _place_words(a) - ignore, _place_words(b) - ignore
+    return bool(one and two) and len(one & two) >= min(2, len(one), len(two))
+
+
+def _wish_legs(
+    ctx: dict[str, Any], wishes: list[dict[str, Any]], destination: str, first_day: date, last_day: date,
+    windows: list[Window], slots: list[dict[str, Any]], trace: list[dict[str, Any]], notes: list[str],
+) -> list[dict[str, Any]]:
+    """What the group asked for by name goes in first, on the day and at the time they gave."""
+    n, legs = len(ctx["members"]), []
+    days = list(dict.fromkeys(w[0].astimezone(IST).date() for w in windows))
+    # Wishes with a day come first, so an undated one never takes their place.
+    for wish in sorted(wishes, key=lambda w: (w.get("day") is None, not w.get("start_time"))):
+        title = re.sub(r"\s+", " ", str(wish["title"])).strip()[:170]
+        if not title or not days:
+            continue
+        day = None
+        if wish.get("day"):
+            day = last_day + timedelta(days=wish["day"] + 1) if wish["day"] < 0 else first_day + timedelta(days=wish["day"] - 1)
+        clock = parse_clock(wish.get("start_time")) or (
+            time(19, 30) if re.search(r"\bdinner\b", title, re.I) else time(13, 0) if re.search(r"\blunch\b", title, re.I) else time(10, 0)
+        )
+        free = _without(windows, legs)
+        tickets = [s for s in slots if _same_visit(title, s["poi_name"], destination)
+                   and any(lo <= s["window_start"] and s["window_end"] <= hi for lo, hi in free)]
+        if tickets:
+            wanted = at_ist(day or tickets[0]["window_start"].astimezone(IST).date(), clock)
+            leg = _slot_leg(min(tickets, key=lambda s: abs(s["window_start"] - wanted)), n, destination, "You asked for this")
+        else:
+            planned = [l["start"].astimezone(IST).date() for l in legs]
+            target = day or min(days, key=lambda d: (planned.count(d), d))
+            duration = timedelta(minutes=max(30, min(360, int(wish.get("duration_minutes") or 90))))
+            start = _next_fit([w for w in free if w[0].astimezone(IST).date() == target], at_ist(target, clock), duration)
+            # An evening wish on the day they travel home belongs to the evening before.
+            if not start and wish.get("day") == -1 and target - timedelta(days=1) in days:
+                before = target - timedelta(days=1)
+                start = _next_fit([w for w in free if w[0].astimezone(IST).date() == before], at_ist(before, clock), duration)
+            start = start or _next_fit(free, at_ist(target, DAY_OPENS), duration) or _next_fit(free, free[0][0] if free else at_ist(target, clock), duration)
+            if not start:
+                notes.append(f"There was no free time for {title}, so it is not in the plan.")
+                continue
+            leg = {
+                "kind": wish.get("kind") or "ACTIVITY", "title": title, "start": start, "end": start + duration, "fixed": False,
+                "est_cost_inr": round(max(0.0, min(10000.0, float(wish.get("cost_per_person_inr") or 0)))) * n,
+                "supplier_meta": {"destination": destination, "price_source": "ai_estimate", "why": "You asked for this"},
+            }
+        leg["wish"] = True
+        legs.append(leg)
+        asked = at_ist(day, clock) if day and wish.get("start_time") else None
+        trace.append({"step": "place_wish", "status": "done", "title": leg["title"], "when": fmt_when(leg["start"])})
+        if wish.get("day") == -1 and leg["start"].astimezone(IST).date() == last_day - timedelta(days=1):
+            continue  # everyone leaves on the last day, so this is their last evening
+        if (asked and abs(leg["start"] - asked) >= timedelta(minutes=30)) or (day and leg["start"].astimezone(IST).date() != day):
+            notes.append(f"{leg['title']} is on {fmt_when(leg['start'])}, the closest time that works.")
+    if legs:
+        notes.insert(0, "Your picks are in: " + ", ".join(
+            f"{re.sub(r' — .*', '', l['title'])} ({fmt_when(l['start'])})" for l in sorted(legs, key=lambda l: l["start"])) + ".")
+    return legs
+
+
 def _check_activities(
     answer: dict[str, Any], ctx: dict[str, Any], destination: str, windows: list[Window],
-    slots: list[dict[str, Any]], trace: list[dict[str, Any]],
+    slots: list[dict[str, Any]], trace: list[dict[str, Any]], wishes: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Keep only what matches the facts; anything corrected or refused is written to the trace."""
     n = len(ctx["members"])
     by_id = {int(s["slot_id"]): s for s in slots}
     per_day: dict[date, int] = {}
+    for w in wishes or []:
+        wish_day = w["start"].astimezone(IST).date()
+        per_day[wish_day] = per_day.get(wish_day, 0) + 1
     seen: set[str] = set()
     legs = []
 
@@ -564,6 +680,9 @@ def _check_activities(
             key = title.lower()
         leg_day = leg["start"].astimezone(IST).date()
         if key in seen:
+            continue
+        if any(_same_visit(leg["title"], w["title"], destination) for w in wishes or []):
+            refuse(leg["title"], "The group's own wish for it is already in the plan.")
             continue
         if per_day.get(leg_day, 0) >= _max_activities_per_day(ctx):
             refuse(leg["title"], f"That day already has {_max_activities_per_day(ctx)} activities, the most allowed.")
@@ -659,7 +778,7 @@ def _trim_to_budget(legs: list[dict[str, Any]], budget: float | None, trace: lis
             same_day = [l for l in kept if l in extras and l["start"].astimezone(IST).date() == day]
             if total <= budget:
                 break
-            if not leg["est_cost_inr"] or len(same_day) < 2:
+            if leg.get("wish") or not leg["est_cost_inr"] or len(same_day) < 2:
                 continue
             kept.remove(leg)
             total -= leg["est_cost_inr"]
@@ -823,10 +942,16 @@ def draft_itinerary_with_self_correction(
 
     needs_hotel = req["include_hotel"] and last_day > first_day
     spent = sum(l["est_cost_inr"] for l in transport)
+    wishes = _wish_legs(ctx, req.get("must_do") or [], destination, first_day, last_day, windows, slots, trace, notes)
+    open_windows = _without(windows, wishes)
+    open_slots = [s for s in slots if s["slot_id"] not in {w.get("slot_id") for w in wishes}]
+    wish_cost = sum(w["est_cost_inr"] for w in wishes)
     answer, plan_engine = _ask_for_activities(
-        prompt, ctx, destination, windows, slots, budget - spent if budget else None, needs_hotel, req["kind"] == "REVISE",
-    ) if windows else (None, "rules")
-    activities = _check_activities(answer, ctx, destination, windows, slots, trace) if answer else []
+        prompt, ctx, destination, open_windows, open_slots, budget - spent - wish_cost if budget else None, needs_hotel,
+        req["kind"] == "REVISE", [f"{w['title']} ({fmt_when(w['start'])})" for w in wishes],
+    ) if open_windows else (None, "rules")
+    suggested = _check_activities(answer, ctx, destination, open_windows, open_slots, trace, wishes) if answer else []
+    activities = wishes + suggested if suggested or not open_windows else []
 
     def empty_days() -> list[Window]:
         planned_days = {a["start"].astimezone(IST).date() for a in activities}
@@ -852,7 +977,7 @@ def draft_itinerary_with_self_correction(
         activities += _rules_activities(ctx, destination, empty_days(), [s for s in slots if s["poi_id"] not in used], activities)
     else:
         plan_engine = "rules"
-        activities = _rules_activities(ctx, destination, windows, slots)
+        activities = wishes + _rules_activities(ctx, destination, open_windows, open_slots, wishes)
         notes.append("The AI model was not available, so this is a basic plan built from rules.")
     trace.append({"step": "choose_activities", "engine": plan_engine, "status": "done", "count": len(activities)})
 
@@ -870,7 +995,7 @@ def draft_itinerary_with_self_correction(
             _fit_hotel_to_budget(hotel, budget, spent, trace)
             legs.append(hotel)
     legs += sorted((a for a in activities if a["fixed"]), key=lambda l: l["start"])
-    legs += sorted((a for a in activities if not a["fixed"]), key=lambda l: l["start"])
+    legs += sorted((a for a in activities if not a["fixed"]), key=lambda l: (not l.get("wish"), l["start"]))
     legs = _trim_to_budget(legs, budget, trace, notes)
 
     if inject_overlap_test:
@@ -913,13 +1038,14 @@ _ADDITION_SCHEMA = llm.obj(
 def plan_windows(trip: dict[str, Any], legs: list[dict[str, Any]]) -> list[Window]:
     """Free hours of an existing plan, read from its own travel legs."""
     outbound = [l["span_end"] for l in legs if (l.get("supplier_meta") or {}).get("role") == "outbound"]
-    has_return = any((l.get("supplier_meta") or {}).get("role") == "return" for l in legs)
+    homeward = [l["span_start"] for l in legs if (l.get("supplier_meta") or {}).get("role") == "return"]
+    has_return = bool(homeward)
     first, last = trip["start_date"], trip["end_date"]
     if legs:
         last = min(last, max(l["span_start"] for l in legs).astimezone(IST).date()) if has_return else last
         first = max(first, min(l["span_start"] for l in legs).astimezone(IST).date())
     arrival = max(outbound).astimezone(IST) if outbound else at_ist(first, DAY_OPENS)
-    return _day_windows(first, last, arrival, has_return)
+    return _day_windows(first, last, arrival, has_return, min(homeward, default=None))
 
 
 def _first_gap(legs: list[dict[str, Any]], windows: list[Window], start: datetime, duration: timedelta) -> datetime | None:
@@ -934,7 +1060,7 @@ def _first_gap(legs: list[dict[str, Any]], windows: list[Window], start: datetim
 
 
 def resolve_addition(ctx: dict[str, Any], legs: list[dict[str, Any]], text: str) -> dict[str, Any]:
-    """Work out one new leg from free text, dated inside the trip and placed in a real gap."""
+    """Work out one new leg from free text, dated inside the trip and placed in a real gap. `moved` says so if the asked time was taken."""
     trip, n = ctx["trip"], len(ctx["members"])
     destination = trip_destination(trip, {"legs": legs}) or trip["title"]
     windows = plan_windows(trip, legs)
@@ -964,7 +1090,7 @@ def resolve_addition(ctx: dict[str, Any], legs: list[dict[str, Any]], text: str)
     )
     source = "ai_estimate" if answer else "not_priced"
     found.update(answer or {})
-    day = parse_prompt_date(text) or (parse_day(found["date"]) if re.search(r"\d", text) else None)
+    day = day_of_trip(text, trip["start_date"], trip["end_date"])
     if day and not trip["start_date"] <= day <= trip["end_date"]:
         raise DomainError(f"{fmt_day(day)} is outside the trip ({fmt_day(trip['start_date'])} to {fmt_day(trip['end_date'])}).")
 
@@ -978,13 +1104,18 @@ def resolve_addition(ctx: dict[str, Any], legs: list[dict[str, Any]], text: str)
     if not day_windows:
         raise DomainError("There is no free time on that day of the trip.")
     base = at_ist(day or day_windows[0][0].astimezone(IST).date(), clock or time(10, 0))
-    start = base if clock and day else _first_gap(legs, day_windows, base, duration)
+    busy = next((l for l in legs if clock and l["span_start"] < base + duration and l["span_end"] > base), None)
+    start = base if clock and day and not busy else _first_gap(legs, day_windows, base, duration)
     if not start:
-        raise DomainError("There is no gap left for that. Remove or move something first.")
+        raise DomainError(
+            f"'{busy['title']}' is already at that time and there is no later gap that day. Move or remove it first." if busy
+            else "There is no gap left for that. Remove or move something first."
+        )
     return {
         "kind": found["kind"], "title": str(found["title"])[:170], "start": start, "end": start + duration, "fixed": False,
         "est_cost_inr": round(max(0.0, min(10000.0, float(found["cost_per_person_inr"] or 0)))) * n,
         "supplier_meta": {"destination": destination, "price_source": source, "added_by_request": True}, "engine": engine,
+        **({"moved": f"{fmt_when(base)} clashes with '{busy['title']}', so this is the next free time."} if busy else {}),
     }
 
 
@@ -995,6 +1126,8 @@ def _draft_addition(
     current, trip_id = ctx["current"], int(ctx["trip"]["trip_id"])
     leg = resolve_addition(ctx, current["legs"], prompt)
     engine = leg.pop("engine")
+    if leg.get("moved"):
+        notes.append(leg.pop("moved"))
     windows = plan_windows(ctx["trip"], current["legs"])
     with get_pg_conn() as conn:
         with conn.cursor() as cur:
@@ -1035,9 +1168,8 @@ def preview_transport(ctx: dict[str, Any], itinerary: dict[str, Any], mode: str)
         last = ctx["trip"]["end_date"]
     new_legs = _choose_transport({"transport_mode": mode}, ctx, destination, first, last, None, [])[1]
     if new_legs:
-        windows = _windows_around(new_legs)
         travel = {int(l["leg_id"]) for l in _transport_legs_of(legs)}
-        missed = next((l for l in legs if l["slot_id"] and int(l["leg_id"]) not in travel and not _inside(l, windows)), None)
+        missed = next((l for l in legs if l["slot_id"] and int(l["leg_id"]) not in travel and not _while_there(l, new_legs)), None)
         if missed:
             raise ConflictError(f"Going by {MODE_LABEL.get(mode, mode).lower()} would miss '{missed['title']}'. Remove or change that ticket first.")
     return new_legs
@@ -1045,11 +1177,16 @@ def preview_transport(ctx: dict[str, Any], itinerary: dict[str, Any], mode: str)
 
 def _windows_around(travel: list[dict[str, Any]]) -> list[Window]:
     first, last = (f(l["start"] for l in travel).astimezone(IST).date() for f in (min, max))
-    return _day_windows(first, last, _arrival(travel, first), True)
+    homeward = min((l["start"] for l in travel if l["supplier_meta"].get("role") == "return"), default=None)
+    return _day_windows(first, last, _arrival(travel, first), True, homeward)
 
 
-def _inside(leg: dict[str, Any], windows: list[Window]) -> bool:
-    return any(lo <= leg["span_start"] and leg["span_end"] <= hi for lo, hi in windows)
+def _while_there(leg: dict[str, Any], travel: list[dict[str, Any]]) -> bool:
+    """Whether everyone has arrived before this starts and nobody has left before it ends. A late dinner is fine."""
+    arrives = max((l["end"] for l in travel if l["supplier_meta"].get("role") == "outbound"), default=None)
+    leaves = min((l["start"] for l in travel if l["supplier_meta"].get("role") == "return"), default=None)
+    gap = timedelta(minutes=30)
+    return (not arrives or leg["span_start"] >= arrives + gap) and (not leaves or leg["span_end"] <= leaves - gap)
 
 
 def change_transport(trip_id: int, itinerary_id: int, mode: str) -> dict[str, Any]:
@@ -1059,11 +1196,56 @@ def change_transport(trip_id: int, itinerary_id: int, mode: str) -> dict[str, An
     if not itinerary:
         raise NotFoundError("Plan not found.")
     new_legs = preview_transport(ctx, itinerary, mode)
-    old = _transport_legs_of(itinerary["legs"])
-    old_ids = {int(l["leg_id"]) for l in old}
+    old_ids = {int(l["leg_id"]) for l in _transport_legs_of(itinerary["legs"])}
+    return _swap_travel(ctx, itinerary, old_ids, new_legs, _windows_around(new_legs) if new_legs else None, new_legs)
+
+
+def use_live_flight(itinerary_id: int, leg: dict[str, Any], user_ids: list[int]) -> dict[str, Any]:
+    """Put a real flight in the plan in place of the same people's estimated trip that way, and fit the rest of the plan around it."""
+    found = itinerary_repo.get_itinerary(itinerary_id)
+    if not found:
+        raise NotFoundError("Plan not found.")
+    if found["status"] == "CONFIRMED":
+        raise ConflictError("This plan is already booked, so its flights can't change.")
+    trip_id, role = int(found["trip_id"]), leg["supplier_meta"]["role"]
+    ctx = load_context(trip_id)
+    first, last = ctx["trip"]["start_date"], ctx["trip"]["end_date"]
+    if not first <= leg["start"].astimezone(IST).date() <= last:
+        raise DomainError(f"That flight is outside the trip ({fmt_day(first)} to {fmt_day(last)}).")
+
+    def replaced(l: dict[str, Any]) -> bool:
+        meta = l.get("supplier_meta") or {}
+        if l["kind"] not in ("FLIGHT", "TRANSFER") or meta.get("added_by_request"):
+            return False
+        same_way = meta["role"] == role if meta.get("role") else l["span_start"].astimezone(IST).date() == leg["start"].astimezone(IST).date()
+        return same_way and bool({int(p["user_id"]) for p in l["participants"]} & set(user_ids))
+
+    out = [l for l in found["legs"] if replaced(l)]
+    if any({int(p["user_id"]) for p in l["participants"]} - set(user_ids) for l in out):
+        raise ConflictError("Others share the current booking for that journey. Change it on the Itinerary page first.")
+    old_ids = {int(l["leg_id"]) for l in out}
+    new = {**leg, "fixed": True, "user_ids": user_ids}
+    others = [l for l in found["legs"] if int(l["leg_id"]) not in old_ids and (l.get("supplier_meta") or {}).get("role") in ("outbound", "return")]
+    after = [new, *({"start": l["span_start"], "end": l["span_end"], "supplier_meta": l["supplier_meta"]} for l in others)]
+    arrival = max((l["end"] for l in after if l["supplier_meta"]["role"] == "outbound"), default=at_ist(first, DAY_OPENS))
+    leaves = min((l["start"] for l in after if l["supplier_meta"]["role"] == "return"), default=None)
+    windows = _day_windows(first, last, arrival, bool(leaves), leaves)
+    keep = {int(l["leg_id"]) for l in others}
+    missed = next((l for l in found["legs"] if l["slot_id"] and not _while_there(l, after)), None)
+    if missed:
+        raise ConflictError(f"That flight would miss '{missed['title']}'. Pick another flight, or change that ticket first.")
+    return _swap_travel(ctx, found, old_ids, [new], windows, after, keep)
+
+
+def _swap_travel(
+    ctx: dict[str, Any], itinerary: dict[str, Any], old_ids: set[int], new_legs: list[dict[str, Any]],
+    around: list[Window] | None, travel: list[dict[str, Any]], keep: set[int] = frozenset(),
+) -> dict[str, Any]:
+    """Replace travel legs and move whatever no longer fits. `keep`: other travel, which stays as it is."""
+    trip_id, itinerary_id = int(ctx["trip"]["trip_id"]), int(itinerary["itinerary_id"])
     rest = [l for l in itinerary["legs"] if int(l["leg_id"]) not in old_ids]
-    windows = _windows_around(new_legs) if new_legs else plan_windows(ctx["trip"], rest)
-    moving = [l for l in rest if new_legs and not _inside(l, windows)]
+    windows = around if around is not None else plan_windows(ctx["trip"], rest)
+    moving = [l for l in rest if around is not None and int(l["leg_id"]) not in keep and not _while_there(l, travel)]
     dropped: list[str] = []
     trace: list[dict[str, Any]] = []
     with get_pg_conn() as conn:

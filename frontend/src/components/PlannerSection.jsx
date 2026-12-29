@@ -4,7 +4,7 @@ import { apiRequest } from '../api/client';
 import AllTrips from './AllTrips';
 import ConfirmButton from './ConfirmButton';
 import TripContextBar from './TripContextBar';
-import { inferTripContext, pickEditableItinerary } from '../utils/tripUtils';
+import { groupBudget, inferTripContext, pickEditableItinerary } from '../utils/tripUtils';
 import { dayKey, fmtTime, inr, istDateTime, legLabel, legWhen, statusLabel } from '../utils/format';
 
 const PRICE_NOTES = {
@@ -196,6 +196,13 @@ export default function PlannerSection({ activeTripId, tripDetail, trips = [], g
                     <div className="flex flex-wrap items-start justify-between gap-2 pb-2.5 border-b border-hairline-soft">
                       <div className="min-w-0 flex-1">
                         <h3 className="font-bold">Plan v{it.version} <span className="font-normal text-ink/60">· {statusLabel(it.status)} · {inr(total)}</span></h3>
+                        {groupBudget(tripDetail) > 0 && (
+                          <p className={`text-xs mt-0.5 ${total > groupBudget(tripDetail) ? 'text-rose-700 font-semibold' : 'text-ink/65'}`}>
+                            {total > groupBudget(tripDetail)
+                              ? `${inr(total - groupBudget(tripDetail))} over the ${inr(groupBudget(tripDetail))} budget`
+                              : `Within the ${inr(groupBudget(tripDetail))} budget`}
+                          </p>
+                        )}
                         <p className="text-sm text-ink/75 mt-0.5">{it.summary}</p>
                         {voted && !cancelled && <p className="text-xs text-ink/60 mt-1">Changing this plan clears the votes, so the group votes again.</p>}
                       </div>

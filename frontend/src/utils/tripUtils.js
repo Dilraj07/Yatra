@@ -33,6 +33,13 @@ export function pickActiveItinerary(itineraries = []) {
   );
 }
 
+/** The group's own budget, else the tightest personal limit for everyone. Same rule as the server; 0 when none is set. */
+export function groupBudget(tripDetail) {
+  const members = tripDetail?.members || [];
+  const limits = members.map((m) => Number(m.budget_ceiling || 0)).filter(Boolean);
+  return Number(tripDetail?.trip?.group_budget_inr || 0) || (limits.length ? Math.min(...limits) * members.length : 0);
+}
+
 /** Newest plan that can still be changed. */
 export const pickEditableItinerary = (itineraries = []) => itineraries.find((i) => i.status !== 'CONFIRMED') || null;
 

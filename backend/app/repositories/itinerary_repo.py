@@ -7,24 +7,26 @@ from app.core.db import get_pg_conn
 from app.repositories import trip_repo, voting_repo
 
 
+_LEGS_SQL = (
+    "SELECT il.leg_id, il.itinerary_id, il.poi_id, il.slot_id, il.seq, il.kind, il.title, "
+    "lower(il.span) AS span_start, upper(il.span) AS span_end, il.est_cost_inr, il.supplier_meta, "
+    "COALESCE(json_agg(json_build_object('user_id', u.user_id, 'full_name', u.full_name)) "
+    "FILTER (WHERE u.user_id IS NOT NULL), '[]') AS participants "
+    "FROM itinerary_leg il "
+    "LEFT JOIN leg_participant lp ON lp.leg_id = il.leg_id "
+    "LEFT JOIN app_user u ON u.user_id = lp.user_id "
+    "WHERE il.itinerary_id = %s "
+    "GROUP BY il.leg_id ORDER BY lower(il.span), il.seq"
+)
+
+
 def list_trip_itineraries(trip_id: int) -> list[dict[str, Any]]:
     with get_pg_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM itinerary WHERE trip_id = %s ORDER BY version DESC", (trip_id,))
             itins = cur.fetchall()
             for it in itins:
-                cur.execute(
-                    "SELECT il.leg_id, il.itinerary_id, il.poi_id, il.slot_id, il.seq, il.kind, il.title, "
-                    "lower(il.span) AS span_start, upper(il.span) AS span_end, il.est_cost_inr, il.supplier_meta, "
-                    "COALESCE(json_agg(json_build_object('user_id', u.user_id, 'full_name', u.full_name)) "
-                    "FILTER (WHERE u.user_id IS NOT NULL), '[]') AS participants "
-                    "FROM itinerary_leg il "
-                    "LEFT JOIN leg_participant lp ON lp.leg_id = il.leg_id "
-                    "LEFT JOIN app_user u ON u.user_id = lp.user_id "
-                    "WHERE il.itinerary_id = %s "
-                    "GROUP BY il.leg_id ORDER BY lower(il.span), il.seq",
-                    (it["itinerary_id"],),
-                )
+                cur.execute(_LEGS_SQL, (it["itinerary_id"],))
                 it["legs"] = cur.fetchall()
             return itins
 
@@ -36,7 +38,7 @@ def get_itinerary(itinerary_id: int) -> dict[str, Any] | None:
             itin = cur.fetchone()
             if not itin:
                 return None
-            cur.execute("SELECT * FROM itinerary_leg WHERE itinerary_id = %s ORDER BY lower(span), seq", (itinerary_id,))
+            cur.execute(_LEGS_SQL, (itinerary_id,))
             itin["legs"] = cur.fetchall()
             return itin
 

@@ -5,6 +5,7 @@ import { openRazorpayCheckout } from '../api/payment';
 import AllTrips from './AllTrips';
 import ConfirmButton from './ConfirmButton';
 import TripContextBar from './TripContextBar';
+import { groupBudget } from '../utils/tripUtils';
 import { fmtDay, inr, signedInr } from '../utils/format';
 
 const RULES = {
@@ -18,6 +19,9 @@ const BLANK = { expenseId: null, description: '', amount: '', currency: 'INR', r
 
 // Ledger entries written by payments are undone with a refund, not edited by hand.
 const isPaymentEntry = (e) => /^(Group booking|Own share|Settlement) payment \(/.test(e.description);
+
+// Money passed between members to settle up is not trip spending.
+const isSettling = (e) => /^(Settlement payment \(|Paid back )/.test(e.description);
 
 export default function ExpensesSection({ activeTripId, tripDetail, trips = [], groupedOverview = [], finances, holds = [], currentUser, onSelectTrip, onRefresh, notify, itineraries = [] }) {
   const members = tripDetail?.members || [];
@@ -98,6 +102,22 @@ export default function ExpensesSection({ activeTripId, tripDetail, trips = [], 
     setForm({ expenseId: exp.expense_id, description: exp.description, amount: String(Number(exp.amount)), currency: exp.currency, rate: String(Number(exp.fx_to_inr)), payerId: String(exp.payer_id), rule, shares: rule === 'EXACT' ? sharesOf(exp) : {} });
   }
 
+  const spending = expenses.filter((e) => !isSettling(e));
+  const spent = spending.reduce((sum, e) => sum + Number(e.amount) * Number(e.fx_to_inr), 0);
+  const myShare = spending.reduce((sum, e) => sum + (sharesOf(e)[currentUser?.user_id] || 0), 0);
+  const budget = groupBudget(tripDetail);
+
+  /** Settled in cash or by UPI, outside the app. */
+  function markPaid(s) {
+    return run(
+      () => apiRequest('/api/expenses', {
+        method: 'POST',
+        body: JSON.stringify({ trip_id: activeTripId, payer_id: s.from_user_id, description: `Paid back ${s.to_name}`, amount: Number(s.amount_inr), rule: 'EXACT', exact_shares: { [s.to_user_id]: Number(s.amount_inr) } }),
+      }),
+      `Recorded: ${s.from_name.split(' ')[0]} paid ${s.to_name.split(' ')[0]} ${inr(s.amount_inr)}.`
+    );
+  }
+
   function settle(s) {
     openRazorpayCheckout({
       amountInr: Number(s.amount_inr),
@@ -137,6 +157,27 @@ export default function ExpensesSection({ activeTripId, tripDetail, trips = [], 
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <div className="lg:col-span-2 space-y-6 min-w-0">
+            <section className="editorial-card space-y-3">
+              <h3 className="font-bold">Spending</h3>
+              <dl className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-sm">
+                {[
+                  ['Group total', inr(spent)],
+                  ['Your share', inr(myShare)],
+                  budget > 0 && [spent > budget ? 'Over budget by' : 'Budget left', inr(Math.abs(budget - spent)), `of ${inr(budget)}`],
+                ].filter(Boolean).map(([label, value, note]) => (
+                  <div key={label}>
+                    <dt className="text-xs text-ink/65">{label}</dt>
+                    <dd className={`text-lg font-bold ${label === 'Over budget by' ? 'text-rose-700' : ''}`}>{value} {note && <span className="text-xs font-normal text-ink/65">{note}</span>}</dd>
+                  </div>
+                ))}
+              </dl>
+              {budget > 0 && (
+                <div role="progressbar" aria-label="Budget used" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(100, Math.round((spent / budget) * 100))} className="h-2 rounded-full bg-surface-soft overflow-hidden">
+                  <div className={`h-full ${spent > budget ? 'bg-rose-600' : 'bg-emerald-600'}`} style={{ width: `${Math.min(100, (spent / budget) * 100)}%` }} />
+                </div>
+              )}
+            </section>
+
             <section className="editorial-card space-y-4">
               <h3 className="font-bold">Balances</h3>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -160,6 +201,16 @@ export default function ExpensesSection({ activeTripId, tripDetail, trips = [], 
                       <span className="flex items-center gap-2">{s.from_name} <ArrowRight className="w-4 h-4" aria-label="pays" /> {s.to_name}</span>
                       <span className="flex items-center gap-3">
                         <strong>{inr(s.amount_inr)}</strong>
+                        {!cancelled && [s.from_user_id, s.to_user_id].includes(currentUser?.user_id) && (
+                          <ConfirmButton
+                            question={`Record ${inr(s.amount_inr)} as paid in cash or UPI?`}
+                            confirmLabel="Yes, paid"
+                            onConfirm={() => markPaid(s)}
+                            className="btn-secondary text-xs py-1.5 px-3"
+                          >
+                            Mark as paid
+                          </ConfirmButton>
+                        )}
                         {s.from_user_id === currentUser?.user_id ? (
                           <button type="button" onClick={() => settle(s)} className="btn-success text-xs py-1.5 px-3">
                             <CreditCard className="w-3.5 h-3.5" /> Pay

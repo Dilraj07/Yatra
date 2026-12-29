@@ -278,3 +278,41 @@ def test_popular_region_names_look_up_their_main_town(monkeypatch):
     monkeypatch.setattr(places, "_GEOCODED", {})
     assert places.resolve_destination("Coorg")["name"] == "Coorg"
     assert asked == ["Madikeri"]
+
+
+@pytest.mark.parametrize("text,offset", [
+    ("move dinner to 8pm", None), ("move dinner to 20:30", None), ("add yoga on day 2 at 7am", 1),
+    ("dinner on the last evening", 3), ("a walk on the first morning", 0),
+])
+def test_a_time_is_never_read_as_a_day(text, offset):
+    start = date.today() + timedelta(days=30)
+    assert ai_planner.day_of_trip(text, start, start + timedelta(days=3)) == (None if offset is None else start + timedelta(days=offset))
+
+
+def test_named_wishes_go_on_the_day_and_time_asked():
+    ctx = _context("Bengaluru")
+    first, last = ctx["trip"]["start_date"], ctx["trip"]["end_date"]
+    leaves = ai_planner.at_ist(last, ai_planner.RETURN_DEPARTS)
+    windows = ai_planner._day_windows(first, last, ai_planner.at_ist(first, ai_planner.time(9)), True, leaves)
+    wish = {"kind": "ACTIVITY", "duration_minutes": 120, "cost_per_person_inr": 2000}
+    notes: list = []
+    legs = ai_planner._wish_legs(ctx, [
+        {**wish, "title": "Dinner at Thalassa", "day": -1, "start_time": "19:30"},
+        {**wish, "title": "Scuba diving", "day": 2, "start_time": "09:00"},
+    ], "Goa", first, last, windows, [], [], notes)
+    when = {l["title"]: l["start"] for l in legs}
+    assert when["Scuba diving"] == ai_planner.at_ist(first + timedelta(days=1), ai_planner.time(9))
+    # Everyone flies home on the last afternoon, so the last evening is the one before.
+    assert when["Dinner at Thalassa"] == ai_planner.at_ist(last - timedelta(days=1), ai_planner.time(19, 30))
+    assert "Your picks are in" in notes[0] and len(notes) == 1
+    answer = {"activities": [
+        {"title": "Thalassa Greek Restaurant", "date": str(first), "start_time": "19:00", "duration_minutes": 90, "kind": "ACTIVITY", "slot_id": None, "cost_per_person_inr": 900},
+        {"title": "Fontainhas walk", "date": str(first), "start_time": "11:00", "duration_minutes": 90, "kind": "ACTIVITY", "slot_id": None, "cost_per_person_inr": 0},
+    ]}
+    kept = ai_planner._check_activities(answer, ctx, "Goa", ai_planner._without(windows, legs), [], [], legs)
+    assert [l["title"] for l in kept] == ["Fontainhas walk"]
+
+
+def test_rupees_ignore_an_exchange_rate():
+    from app.schemas.expense import ExpenseCreate
+    assert ExpenseCreate(trip_id=1, payer_id=1, description="Tea", amount=10, currency="INR", fx_to_inr=5).fx_to_inr == 1

@@ -1,5 +1,6 @@
 """Free live lookups that need no key: sights near a city, and currency rates."""
 import logging
+import re
 import time
 from typing import Any
 from urllib.parse import quote
@@ -25,6 +26,10 @@ def _get_cached(key: str) -> Any | None:
 
 def _set_cached(key: str, val: Any) -> None:
     _CACHE[key] = (time.time(), val)
+
+
+# Wikipedia articles near a city that nobody would travel to see.
+_NOT_A_SIGHT = re.compile(r"\b(?:constituency|railway|station|metro|district|taluka?|tehsil|division|school|college|university|hospital|airport|municipal\w*|corporation|election|company|battle|siege|bombings?|attacks?)\b", re.I)
 
 
 def fetch_live_city_places(
@@ -118,7 +123,7 @@ def fetch_live_city_places(
                 if geo_resp.status_code == 200:
                     for item in (geo_resp.json().get("query") or {}).get("geosearch") or []:
                         title = (item.get("title") or "").strip()
-                        if not title or len(title) < 3 or title.lower() in seen_names:
+                        if len(title) < 3 or title.lower() in seen_names or _NOT_A_SIGHT.search(title):
                             continue
                         seen_names.add(title.lower())
                         places.append({
