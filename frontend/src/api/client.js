@@ -2,6 +2,9 @@
 
 export const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
 
+/** One-click demo accounts: on in local development and the local Docker demo, off on a public site. */
+export const SHOW_QUICK_LOGIN = import.meta.env.DEV || import.meta.env.VITE_SHOW_QUICK_LOGIN === 'true';
+
 export function apiUrl(path) {
   if (!path || path.startsWith('http://') || path.startsWith('https://')) return path;
   return `${API_BASE}${path.startsWith('/') ? '' : '/'}${path}`;

@@ -62,28 +62,29 @@ def book_flight_duffel(
                     "https://api.duffel.com/air/airports?limit=1",
                     headers={"Authorization": f"Bearer {settings.duffel_api_key}", "Duffel-Version": "v2"},
                 )
-                ref = f"duf_live_{uuid.uuid4().hex[:10]}"
+                ref = f"sim_duf_{uuid.uuid4().hex[:10]}"
                 resp = {
                     "status": "confirmed",
                     "order_ref": ref,
+                    "simulated": True,
                     "http_status": r.status_code,
                     "amount_inr": float(leg["est_cost_inr"]),
                 }
-                _log_snapshot(trip_id, saga_id, "duffel", "create_order", req, resp, "duffel_sandbox_api")
+                _log_snapshot(trip_id, saga_id, "duffel", "create_order", req, resp, "simulated_after_api_check")
                 return resp
         except Exception as exc:
-            _log_snapshot(trip_id, saga_id, "duffel", "api_fallback", req, {"reason": str(exc)}, "sandbox_local")
+            _log_snapshot(trip_id, saga_id, "duffel", "api_fallback", req, {"reason": str(exc)}, "simulated")
 
-    ref = f"duf_ord_{hashlib.sha256(idempotency_key.encode()).hexdigest()[:10]}"
+    ref = f"sim_duf_{hashlib.sha256(idempotency_key.encode()).hexdigest()[:10]}"
     resp = {
         "status": "confirmed",
         "order_ref": ref,
-        "pnr": f"YT{ref[-6:].upper()}",
+        "simulated": True,
         "carrier": (leg.get("supplier_meta") or {}).get("airline", "IndiGo"),
         "amount_inr": float(leg["est_cost_inr"]),
         "cancellable": True,
     }
-    _log_snapshot(trip_id, saga_id, "duffel", "create_order", req, resp, "sandbox_local")
+    _log_snapshot(trip_id, saga_id, "duffel", "create_order", req, resp, "simulated")
     return resp
 
 
@@ -118,27 +119,29 @@ def book_hotel_liteapi(
                     "https://api.liteapi.travel/v3.0/data/currencies",
                     headers={"X-API-Key": settings.liteapi_key},
                 )
-                ref = f"lite_live_{uuid.uuid4().hex[:10]}"
+                ref = f"sim_lite_{uuid.uuid4().hex[:10]}"
                 resp = {
                     "status": "confirmed",
                     "booking_ref": ref,
+                    "simulated": True,
                     "http_status": r.status_code,
                     "amount_inr": float(leg["est_cost_inr"]),
                 }
-                _log_snapshot(trip_id, saga_id, "liteapi", "book_hotel", req, resp, "liteapi_sandbox_api")
+                _log_snapshot(trip_id, saga_id, "liteapi", "book_hotel", req, resp, "simulated_after_api_check")
                 return resp
         except Exception as exc:
-            _log_snapshot(trip_id, saga_id, "liteapi", "api_fallback", req, {"reason": str(exc)}, "sandbox_local")
+            _log_snapshot(trip_id, saga_id, "liteapi", "api_fallback", req, {"reason": str(exc)}, "simulated")
 
-    ref = f"lite_bk_{hashlib.sha256(idempotency_key.encode()).hexdigest()[:10]}"
+    ref = f"sim_lite_{hashlib.sha256(idempotency_key.encode()).hexdigest()[:10]}"
     resp = {
         "status": "confirmed",
         "booking_ref": ref,
+        "simulated": True,
         "hotel_name": leg["title"],
         "amount_inr": float(leg["est_cost_inr"]),
         "free_cancellation": True,
     }
-    _log_snapshot(trip_id, saga_id, "liteapi", "book_hotel", req, resp, "sandbox_local")
+    _log_snapshot(trip_id, saga_id, "liteapi", "book_hotel", req, resp, "simulated")
     return resp
 
 

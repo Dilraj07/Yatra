@@ -1,5 +1,5 @@
 -- =============================================================================
--- Migration 006: group budget, operator role, booking history, wider audit trail
+-- Migration 007: group budget, operator role, booking history, wider audit trail
 -- Safe to run repeatedly.
 -- =============================================================================
 

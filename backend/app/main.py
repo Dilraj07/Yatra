@@ -110,6 +110,7 @@ def health():
         "openai_configured": bool(settings.openai_api_key),
         "openai_model": settings.openai_model if settings.openai_api_key else None,
         "ai_engine": f"openai_{settings.openai_model}" if settings.openai_api_key else ("gemini" if settings.gemini_api_key else "local"),
+        "email_invites_configured": bool(settings.smtp_host and settings.smtp_from),
     }
 
 

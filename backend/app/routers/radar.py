@@ -8,7 +8,7 @@ from app.core.config import settings
 from app.core.exceptions import DomainError, NotFoundError
 from app.core.security import get_current_user
 from app.core.timeutil import ist_today, parse_day
-from app.services import places
+from app.services import live_data, places
 
 logger = logging.getLogger("yatra.radar")
 
@@ -435,3 +435,18 @@ def get_live_hotel_prices(
     _CACHE[cache_key] = (time.time() + PRICE_CACHE_SECS - CACHE_TTL_SECS, result)  # 10-min TTL for hotel rates
     return result
 
+
+@router.get("/places")
+def get_live_places(
+    city: str = Query(..., min_length=2, max_length=60),
+    limit: int = Query(8, ge=1, le=20),
+):
+    """Sights near a city, from OpenStreetMap and Wikipedia."""
+    dest = _place(city)
+    return live_data.fetch_live_city_places(dest["name"], lat=dest["lat"], lon=dest["lon"], limit=limit)
+
+
+@router.get("/fx")
+def get_live_fx_rate(currency: str = Query("INR", pattern="^[A-Za-z]{3}$")):
+    """How many rupees one unit of a currency is worth (European Central Bank daily rate)."""
+    return live_data.fetch_live_fx_to_inr(currency)

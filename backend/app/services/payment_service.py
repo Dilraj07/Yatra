@@ -471,7 +471,7 @@ def handle_razorpay_webhook(raw_body: bytes, signature: str, event_payload: dict
         return {"status": "captured", **res}
 
     if event == "payment.failed":
-        if payment["status"] in ("CREATED", "PENDING"):
+        if payment["status"] in ("CREATED", "AUTHORIZED"):
             reason = str(entity.get("error_description") or "Webhook reported payment failure")
             payment_repo.mark_payment_failed(int(payment["payment_id"]), reason)
         return {"status": "marked_failed", "order_id": order_id}

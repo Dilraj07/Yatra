@@ -627,3 +627,82 @@ def test_db_diagnostic_normalizes_scheme_and_strips_credentials(monkeypatch):
     assert r_login.status_code == 503
     assert "db.example.com:5432/yatra_db" in r_login.json()["detail"]["message"]
     assert "supersecret" not in r_login.text
+
+
+def test_live_places_and_fx_routes(monkeypatch):
+    from app.services import live_data
+    import app.routers.radar as radar_mod
+
+    live_data._CACHE.clear()
+    radar_mod._CACHE.clear()
+
+    class FakeResp:
+        def __init__(self, status_code, payload=None, text="", headers=None):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text
+            self.headers = headers or {}
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                import httpx
+                raise httpx.HTTPStatusError("err", request=None, response=None)
+            return self
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, **kwargs):
+            if "wikipedia.org" in url:
+                return FakeResp(200, payload={
+                    "extract": "Jaipur is the capital of Rajasthan.",
+                    "coordinates": {"lat": 26.9124, "lon": 75.7873},
+                    "content_urls": {"desktop": {"page": "https://en.wikipedia.org/wiki/Jaipur"}},
+                })
+            if "frankfurter" in url:
+                return FakeResp(200, payload={"date": "2026-12-07", "rates": {"INR": 84.55}})
+            if "open-meteo.com" in url:
+                return FakeResp(200, payload={"current_weather": {"temperature": 27.0, "windspeed": 8.0, "weathercode": 0, "time": "2026-12-07T11:00"}})
+            return FakeResp(404)
+
+        def post(self, url, **kwargs):
+            if "overpass-api.de" in url:
+                return FakeResp(200, payload={
+                    "elements": [
+                        {"lat": 26.9855, "lon": 75.8513, "tags": {"name": "Amber Fort", "tourism": "attraction"}},
+                        {"lat": 26.9239, "lon": 75.8267, "tags": {"name": "Hawa Mahal", "historic": "palace"}},
+                    ]
+                })
+            return FakeResp(404)
+
+    monkeypatch.setattr(live_data.httpx, "Client", FakeClient)
+    monkeypatch.setattr(radar_mod.httpx, "Client", FakeClient)
+    monkeypatch.setattr(settings, "dev_auth_bypass", False)
+
+    client = TestClient(app)
+
+    # A blank city is refused, never silently swapped for another one
+    assert client.get("/api/radar/weather?city=").status_code == 422
+
+    # Live places discovery
+    r_places = client.get("/api/radar/places?city=Jaipur")
+    assert r_places.status_code == 200
+    pdata = r_places.json()
+    assert pdata["available"] is True
+    assert [p["name"] for p in pdata["places"]] == ["Amber Fort", "Hawa Mahal"]
+
+    # Live FX rate
+    r_fx = client.get("/api/radar/fx?currency=USD")
+    assert r_fx.status_code == 200
+    assert r_fx.json()["fx_to_inr"] == 84.55
+    assert client.get("/api/radar/fx?currency=../x").status_code == 422

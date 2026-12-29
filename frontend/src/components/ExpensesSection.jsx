@@ -13,7 +13,8 @@ const RULES = {
   PERCENTAGE: { label: 'By percentage', hint: 'Enter each share. They must add up to 100.', unit: '%' },
   SHARES: { label: 'By shares', hint: 'For example 2 for a couple and 1 for a single traveller.', unit: 'shares' },
 };
-const BLANK = { expenseId: null, description: '', amount: '', payerId: '', rule: 'EQUAL', shares: {} };
+const CURRENCIES = ['INR', 'USD', 'EUR', 'GBP', 'AED', 'SGD', 'THB', 'JPY'];
+const BLANK = { expenseId: null, description: '', amount: '', currency: 'INR', rate: '1', payerId: '', rule: 'EQUAL', shares: {} };
 
 // Ledger entries written by payments are undone with a refund, not edited by hand.
 const isPaymentEntry = (e) => /^(Group booking|Own share|Settlement) payment \(/.test(e.description);
@@ -36,8 +37,22 @@ export default function ExpensesSection({ activeTripId, tripDetail, trips = [], 
   const payerId = Number(form.payerId || currentUser?.user_id);
   const amount = Number(form.amount || 0);
   const entered = members.reduce((sum, m) => sum + Number(form.shares[m.user_id] || 0), 0);
-  const target = form.rule === 'EXACT' ? amount : 100;
+  const foreign = form.currency !== 'INR';
+  const totalInr = Math.round(amount * Number(foreign ? form.rate || 0 : 1) * 100) / 100;
+  const target = form.rule === 'EXACT' ? totalInr : 100;
   const splitOk = form.rule === 'EQUAL' || (form.rule === 'SHARES' ? entered > 0 : Math.abs(entered - target) < 0.005);
+
+  async function chooseCurrency(currency) {
+    setForm((f) => ({ ...f, currency, rate: currency === 'INR' ? '1' : '' }));
+    if (currency === 'INR') return;
+    const res = await apiRequest(`/api/radar/fx?currency=${currency}`).catch(() => null);
+    if (!res?.available) {
+      notify('error', `Today's ${currency} rate isn't available. Type the rate yourself.`);
+      return;
+    }
+    // Ignore a late answer if another currency was picked or a rate was typed meanwhile.
+    setForm((f) => (f.currency === currency && !f.rate ? { ...f, rate: String(res.fx_to_inr) } : f));
+  }
 
   async function run(action, message) {
     setBusy(true);
@@ -61,6 +76,8 @@ export default function ExpensesSection({ activeTripId, tripDetail, trips = [], 
       payer_id: payerId,
       description: form.description.trim(),
       amount,
+      currency: form.currency,
+      fx_to_inr: foreign ? Number(form.rate) : 1,
       rule: form.rule,
       ...(form.rule === 'EQUAL' ? {} : { exact_shares: Object.fromEntries(members.map((m) => [m.user_id, Number(form.shares[m.user_id] || 0)])) }),
     };
@@ -78,7 +95,7 @@ export default function ExpensesSection({ activeTripId, tripDetail, trips = [], 
   function editExpense(exp) {
     // Uneven splits come back as amounts, which is what the ledger stores.
     const rule = exp.rule === 'EQUAL' ? 'EQUAL' : 'EXACT';
-    setForm({ expenseId: exp.expense_id, description: exp.description, amount: String(Number(exp.amount)), payerId: String(exp.payer_id), rule, shares: rule === 'EXACT' ? sharesOf(exp) : {} });
+    setForm({ expenseId: exp.expense_id, description: exp.description, amount: String(Number(exp.amount)), currency: exp.currency, rate: String(Number(exp.fx_to_inr)), payerId: String(exp.payer_id), rule, shares: rule === 'EXACT' ? sharesOf(exp) : {} });
   }
 
   function settle(s) {
@@ -184,7 +201,7 @@ export default function ExpensesSection({ activeTripId, tripDetail, trips = [], 
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div className="min-w-0 flex-1">
                           <div className="font-medium break-words">{exp.description}</div>
-                          <div className="text-xs text-ink/60">Paid by {exp.payer_name} on {fmtDay(exp.created_at)}</div>
+                          <div className="text-xs text-ink/60">Paid by {exp.payer_name} on {fmtDay(exp.created_at)}{exp.currency !== 'INR' && ` · ${exp.currency} ${Number(exp.amount)} at ₹${Number(exp.fx_to_inr)}`}</div>
                         </div>
                         <strong>{inr(Number(exp.amount) * Number(exp.fx_to_inr))}</strong>
                         {canEdit(exp) && (
@@ -218,9 +235,22 @@ export default function ExpensesSection({ activeTripId, tripDetail, trips = [], 
               <label className="block text-xs font-semibold">What for
                 <input className="field-input mt-1" placeholder="e.g. Dinner" value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} minLength={2} required />
               </label>
-              <label className="block text-xs font-semibold">Amount (₹)
-                <input className="field-input mt-1" type="number" min="0.01" step="0.01" placeholder="e.g. 1500" value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} required />
-              </label>
+              <div className="flex gap-2">
+                <label className="block text-xs font-semibold flex-1 min-w-0">Amount
+                  <input className="field-input mt-1" type="number" min="0.01" step="0.01" placeholder="e.g. 1500" value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} required />
+                </label>
+                <label className="block text-xs font-semibold w-24">Currency
+                  <select className="field-input mt-1" value={form.currency} onChange={(e) => chooseCurrency(e.target.value)}>
+                    {CURRENCIES.map((c) => <option key={c} value={c}>{c}</option>)}
+                  </select>
+                </label>
+              </div>
+              {foreign && (
+                <label className="block text-xs font-semibold">Rupees for 1 {form.currency}
+                  <input className="field-input mt-1" type="number" min="0.0001" step="any" placeholder="Looking up today's rate…" value={form.rate} onChange={(e) => setForm({ ...form, rate: e.target.value })} required />
+                  {totalInr > 0 && <span className="block mt-1 font-normal text-ink/65">Comes to {inr(totalInr)}.</span>}
+                </label>
+              )}
               <label className="block text-xs font-semibold">Paid by
                 <select className="field-input mt-1" value={payerId} onChange={(e) => setForm({ ...form, payerId: e.target.value })}>
                   {members.map((m) => <option key={m.user_id} value={m.user_id}>{m.full_name}</option>)}
@@ -253,7 +283,7 @@ export default function ExpensesSection({ activeTripId, tripDetail, trips = [], 
                   ))}
                   {form.rule !== 'SHARES' && !splitOk && (
                     <p className="text-xs text-rose-700">
-                      {form.rule === 'EXACT' ? `${inr(entered)} of ${inr(amount)} split so far.` : `${entered}% of 100% split so far.`}
+                      {form.rule === 'EXACT' ? `${inr(entered)} of ${inr(totalInr)} split so far.` : `${entered}% of 100% split so far.`}
                     </p>
                   )}
                 </div>

@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { LogOut, RefreshCw, User, Compass, ChevronDown, MessageSquare, MapPin, Ticket, Wallet, Vote, Plane, CreditCard, ScrollText } from 'lucide-react';
 import { useAuth, useUser, useClerk, UserButton } from '@clerk/react';
-import { apiRequest, clearAuthSession, getAuthSource, getStoredUser, clerkSync } from './api/client';
+import { apiRequest, clearAuthSession, getAuthSource, getStoredUser, clerkSync, SHOW_QUICK_LOGIN } from './api/client';
 import AuthModal from './components/AuthModal';
 import ConstraintBanner from './components/ConstraintBanner';
 import TripChatHub from './components/TripChatHub';
@@ -41,7 +41,7 @@ function Welcome({ onSignIn }) {
       <div className="max-w-2xl space-y-4">
         <h1 className="display-lg">Plan a group trip that everyone has agreed to.</h1>
         <p className="editorial-subhead">Chat, plan, vote, pay and settle up in one place.</p>
-        <button type="button" onClick={onSignIn} className="btn-primary">Sign in or try a demo account</button>
+        <button type="button" onClick={onSignIn} className="btn-primary">{SHOW_QUICK_LOGIN ? 'Sign in or try a demo account' : 'Sign in'}</button>
       </div>
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         {HOW_IT_WORKS.map(([title, text]) => (

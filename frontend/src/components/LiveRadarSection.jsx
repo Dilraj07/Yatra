@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Building, Plane, Sun } from 'lucide-react';
+import { Building, Landmark, Plane, Sun } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import TripMap from './TripMap';
 import TripContextBar from './TripContextBar';
@@ -22,6 +22,7 @@ export default function LiveRadarSection({ activeTripId, tripDetail, itineraries
   const [loading, setLoading] = useState(false);
   const [showPlanes, setShowPlanes] = useState(false);
   const feedRequest = useRef(0);
+  const [sights, setSights] = useState(null);
 
   const [origin, setOrigin] = useState(ctx.origins[0]?.city || '');
   const [fareDate, setFareDate] = useState(ctx.startDate);
@@ -46,6 +47,17 @@ export default function LiveRadarSection({ activeTripId, tripDetail, itineraries
       setFeeds({ weather, hotels, flights });
       setLoading(false);
     });
+  }, [city]);
+
+  // Slower than the other lookups, so it loads by itself and never holds them up.
+  useEffect(() => {
+    if (!city) return undefined;
+    let current = true;
+    setSights(null);
+    apiRequest(`/api/radar/places?${query({ city })}`)
+      .catch(() => ({ places: [] }))
+      .then((found) => { if (current) setSights(found); });
+    return () => { current = false; };
   }, [city]);
 
   const lookUp = useCallback(async (key, path, save) => {
@@ -265,6 +277,27 @@ export default function LiveRadarSection({ activeTripId, tripDetail, itineraries
               )}
             </section>
           </div>
+
+          <section className="editorial-card space-y-3">
+            <h3 className="font-bold flex items-center gap-2"><Landmark className="w-4 h-4" /> Sights in {city}</h3>
+            {sights?.summary && (
+              <p className="text-sm text-ink/75">
+                {sights.summary}{' '}
+                {sights.guide_url?.startsWith('https://') && <a href={sights.guide_url} target="_blank" rel="noreferrer" className="underline">Read more on Wikipedia</a>}
+              </p>
+            )}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+              {(sights?.places || []).map((p) => (
+                <div key={p.name} className="rounded-md bg-surface-soft p-3 text-sm min-w-0">
+                  <div className="font-semibold break-words">{p.name}</div>
+                  <div className="text-xs text-ink/65">{p.category}</div>
+                </div>
+              ))}
+            </div>
+            {!sights && <p className="text-sm text-ink/60">Looking for sights…</p>}
+            {sights && !sights.places.length && <p className="text-sm text-ink/60">None to show right now.</p>}
+            {sights?.places.length > 0 && <p className="text-xs text-ink/60">From OpenStreetMap and Wikipedia.</p>}
+          </section>
 
           <TripMap center={feeds.weather?.coordinates} cityName={city} hotels={hotels} liveHotels={rates?.hotels || []} flights={showPlanes ? planes : []}>
             <label className="inline-flex items-center gap-1.5">

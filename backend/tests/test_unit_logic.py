@@ -1,5 +1,6 @@
 from datetime import date, timedelta
 
+import httpx
 from fastapi import HTTPException
 import pytest
 
@@ -259,3 +260,21 @@ def test_budget_is_per_person_only_when_said(monkeypatch, prompt, scope):
     }
     monkeypatch.setattr(ai_planner.llm, "complete_json", lambda *_, **__: (dict(guess), "fake"))
     assert ai_planner.understand_request(prompt, _context("Bengaluru"))[0]["budget_scope"] == scope
+
+
+def test_popular_region_names_look_up_their_main_town(monkeypatch):
+    asked = []
+
+    class Client:
+        def __init__(self, *_, **__): pass
+        def __enter__(self): return self
+        def __exit__(self, *_): return False
+
+        def get(self, _url, params):
+            asked.append(params["name"])
+            return httpx.Response(200, json={"results": [{"name": "Madikeri", "latitude": 12.42, "longitude": 75.73}]})
+
+    monkeypatch.setattr(places.httpx, "Client", Client)
+    monkeypatch.setattr(places, "_GEOCODED", {})
+    assert places.resolve_destination("Coorg")["name"] == "Coorg"
+    assert asked == ["Madikeri"]

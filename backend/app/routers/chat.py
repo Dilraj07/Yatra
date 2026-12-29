@@ -43,7 +43,7 @@ from app.schemas.chat import (
     TaskCreate,
     TaskUpdate,
 )
-from app.services import chat_agent_service, chat_invite_email, chat_permission_service, chat_plan_agent
+from app.services import chat_agent_service, chat_invite_email, chat_permission_service, chat_plan_agent, trip_service
 from app.services.realtime_manager import realtime_manager
 
 logger = logging.getLogger("yatra.chat_router")
@@ -226,6 +226,8 @@ def create_conversation(payload: ConversationCreate, current_user: dict[str, Any
             )
         conv = chat_repo.get_or_create_direct_conversation(uid, int(payload.target_user_id))
     else:
+        if payload.trip_id is not None:
+            trip_service.require_trip_member(payload.trip_id, current_user)
         title = (payload.title or "").strip()
         if not title:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Group title is required.")

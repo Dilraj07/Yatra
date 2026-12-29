@@ -71,7 +71,9 @@ def _require_member(trip_id: int, actor_user_id: int | None) -> dict[str, Any]:
 
 
 def add_member(trip_id: int, payload: MemberAdd, actor_user_id: int | None = None) -> dict[str, Any]:
-    _require_member(trip_id, actor_user_id)
+    detail = _require_member(trip_id, actor_user_id)
+    if payload.role == "ORGANIZER" and actor_user_id is not None and not _is_organizer(detail, actor_user_id):
+        raise DomainError("Only the trip organizer can add another organizer.", status_code=403)
     return trip_repo.add_member(
         trip_id=trip_id,
         user_id=payload.user_id,

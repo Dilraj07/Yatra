@@ -909,7 +909,12 @@ def respond_to_plan_action(
             want_hold = hold_tickets if hold_tickets is not None else bool(payload.get("hold_tickets"))
             if want_hold and action.get("slot_id"):
                 seat_cnt = int(seats or payload.get("seats") or max(1, len(p_ids)))
-                created_hold = inventory_repo.create_hold(int(action["slot_id"]), seat_cnt, int(created_leg["leg_id"]))
+                try:
+                    created_hold = inventory_repo.create_hold(int(action["slot_id"]), seat_cnt, int(created_leg["leg_id"]))
+                except Exception:
+                    # No tickets, no stop: don't leave a visit in the plan that nobody can enter.
+                    itinerary_repo.delete_leg(int(created_leg["leg_id"]))
+                    raise
                 events.append(("hold_updated", {"conversation_id": conv_id, "trip_id": trip_id, "hold": created_hold}))
 
             updated_action = chat_plan_repo.update_plan_action(

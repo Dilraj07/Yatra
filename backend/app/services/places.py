@@ -185,6 +185,13 @@ def known_cities(text: str) -> set[str]:
     return {key for needle, key in [*_ALIASES.items(), *((k, k) for k in DESTINATIONS)] if re.search(rf"\b{re.escape(needle)}\b", lower)}
 
 
+# Holiday names the place search doesn't know, or puts somewhere else: the town to look up instead.
+_LOOK_UP_AS = {
+    "coorg": "Madikeri", "kodagu": "Madikeri", "alleppey": "Alappuzha", "wayanad": "Kalpatta", "pondicherry": "Puducherry",
+    "kutch": "Bhuj", "rann of kutch": "Bhuj", "spiti": "Spiti", "spiti valley": "Spiti",
+}
+
+
 def resolve_destination(city: str) -> dict[str, Any] | None:
     """Coordinates for a place in India: a known hub, else a live lookup. None when it can't be found."""
     raw = (city or "").strip()
@@ -200,13 +207,13 @@ def resolve_destination(city: str) -> dict[str, Any] | None:
         with httpx.Client(timeout=3.5) as client:
             resp = client.get(
                 "https://geocoding-api.open-meteo.com/v1/search",
-                params={"name": raw, "count": 1, "language": "en", "format": "json", "countryCode": "IN"},
+                params={"name": _LOOK_UP_AS.get(key, raw), "count": 1, "language": "en", "format": "json", "countryCode": "IN"},
             )
             results = (resp.json().get("results") or []) if resp.status_code == 200 else []
         if results:
             lat, lon = float(results[0]["latitude"]), float(results[0]["longitude"])
             _GEOCODED[key] = {
-                "name": results[0].get("name") or raw.title(),
+                "name": raw.title() if key in _LOOK_UP_AS else results[0].get("name") or raw.title(),
                 "lat": lat,
                 "lon": lon,
                 "bbox": (round(lat - 0.5, 3), round(lon - 0.5, 3), round(lat + 0.5, 3), round(lon + 0.5, 3)),

@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { X } from 'lucide-react';
 import { SignIn, useUser, useClerk } from '@clerk/react';
-import { apiRequest, setAuthSession } from '../api/client';
+import { apiRequest, setAuthSession, SHOW_QUICK_LOGIN } from '../api/client';
 
 function ClerkAuthTab({
   onClose,
@@ -82,9 +82,9 @@ function ClerkAuthTab({
   return (
     <div className="space-y-3">
       <p className="text-xs text-black/70 bg-surface-soft border border-hairline rounded-lg p-3">
-        Demo accounts (@yatra.local) don't work in this form.{' '}
+        {SHOW_QUICK_LOGIN ? "Demo accounts (@yatra.local) don't work in this form." : 'Have a Yatra email and password?'}{' '}
         <button type="button" onClick={onSwitchDemo} className="text-sky-700 underline font-semibold">
-          Use a demo account
+          {SHOW_QUICK_LOGIN ? 'Use a demo account' : 'Sign in with email'}
         </button>
       </p>
       <div className="clerk-container w-full flex justify-center">
@@ -211,7 +211,7 @@ export default function AuthModal({
                   : 'text-black/60 hover:text-black'
               }`}
             >
-              Email or demo account
+              {SHOW_QUICK_LOGIN ? 'Email or demo account' : 'Email'}
             </button>
             <button
               type="button"
@@ -245,7 +245,7 @@ export default function AuthModal({
         {(!hasClerk || activeTab === 'demo') && (
           <div className="space-y-5">
             {/* 1-Click Fast Logins */}
-            <div>
+            {SHOW_QUICK_LOGIN && <div>
               <span className="text-xs font-semibold block mb-2 text-black/60">Try a demo account</span>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {[
@@ -275,10 +275,10 @@ export default function AuthModal({
                   </button>
                 ))}
               </div>
-            </div>
+            </div>}
 
             {/* Direct Form Fallback */}
-            <div className="pt-3 border-t border-hairline space-y-3">
+            <div className={SHOW_QUICK_LOGIN ? 'pt-3 border-t border-hairline space-y-3' : 'space-y-3'}>
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold text-black/60">
                   {demoMode === 'login' ? 'Sign in with email' : 'Create an account'}

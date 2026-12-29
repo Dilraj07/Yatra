@@ -183,7 +183,7 @@ CREATE TABLE vote (
 
 CREATE TABLE booking_saga (
     saga_id      BIGSERIAL PRIMARY KEY,
-    itinerary_id BIGINT NOT NULL UNIQUE REFERENCES itinerary(itinerary_id) ON DELETE RESTRICT,
+    itinerary_id BIGINT NOT NULL REFERENCES itinerary(itinerary_id) ON DELETE RESTRICT,
     state        TEXT NOT NULL DEFAULT 'INITIATED'
                  CHECK (state IN (
                      'INITIATED', 'HOLDING_SLOTS', 'BOOKING_SUPPLIERS',
@@ -193,6 +193,11 @@ CREATE TABLE booking_saga (
     started_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     finished_at  TIMESTAMPTZ
 );
+
+-- At most one CONFIRMED booking saga per itinerary; failed/rolled-back attempts stay for audit history
+CREATE UNIQUE INDEX uq_booking_saga_one_confirmed_per_itinerary
+    ON booking_saga (itinerary_id)
+    WHERE state = 'CONFIRMED';
 
 CREATE TABLE saga_step (
     step_id         BIGSERIAL PRIMARY KEY,

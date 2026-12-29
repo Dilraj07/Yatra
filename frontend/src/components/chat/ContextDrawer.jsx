@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { chatApi } from '../../api/chatApi';
+import { apiRequest } from '../../api/client';
 import { fmtWhen, inr, legLabel, legWhen, statusLabel } from '../../utils/format';
 
 const STATUS_STYLES = {
@@ -79,6 +80,11 @@ export default function ContextDrawer({
   const [copiedCode, setCopiedCode] = useState('');
   const [inviteEmail, setInviteEmail] = useState('');
   const [sendingInvite, setSendingInvite] = useState(false);
+  const [canEmailInvites, setCanEmailInvites] = useState(false);
+  useEffect(() => {
+    apiRequest('/api/health').then((h) => setCanEmailInvites(Boolean(h.email_invites_configured))).catch(() => {});
+  }, []);
+  const inviteLink = (code) => `${window.location.origin}/?invite=${encodeURIComponent(code)}`;
   const [summarizing, setSummarizing] = useState(false);
   const [planPrompt, setPlanPrompt] = useState('');
   const [planBusy, setPlanBusy] = useState(false);
@@ -255,11 +261,11 @@ export default function ContextDrawer({
       const code = res?.invitation?.invite_code;
       await onRefreshInvitations();
       if (code) {
-        await navigator.clipboard.writeText(code);
+        await navigator.clipboard.writeText(inviteLink(code));
         setCopiedCode(code);
         setTimeout(() => setCopiedCode(''), 2000);
       }
-      onSuccessNotice?.('Invite code copied.');
+      onSuccessNotice?.('Invite link copied.');
     } catch (err) {
       onError?.(err.message);
     }
@@ -1073,7 +1079,7 @@ export default function ContextDrawer({
                   </form>
                 )}
 
-                <form onSubmit={handleEmailInvite} className="flex items-center gap-2">
+                {canEmailInvites && <form onSubmit={handleEmailInvite} className="flex items-center gap-2">
                   <input
                     type="email"
                     aria-label="Invite by email"
@@ -1086,7 +1092,7 @@ export default function ContextDrawer({
                   <button type="submit" disabled={sendingInvite || !inviteEmail.trim()} className="px-3 py-1.5 rounded-pill bg-black text-white text-xs font-semibold disabled:opacity-40 shrink-0">
                     {sendingInvite ? 'Sending…' : 'Send invite'}
                   </button>
-                </form>
+                </form>}
 
                 <button
                   type="button"
@@ -1096,12 +1102,12 @@ export default function ContextDrawer({
                   {copiedCode ? (
                     <>
                       <Check className="w-3.5 h-3.5 text-emerald-600" />
-                      <span>Copied Code: {copiedCode}</span>
+                      <span>Link copied</span>
                     </>
                   ) : (
                     <>
                       <KeyRound className="w-3.5 h-3.5" />
-                      <span>Create & Copy Invite Code</span>
+                      <span>Create &amp; copy invite link</span>
                     </>
                   )}
                 </button>
@@ -1122,14 +1128,14 @@ export default function ContextDrawer({
                               type="button"
                               onClick={async () => {
                                 try {
-                                  await navigator.clipboard.writeText(inv.invite_code);
-                                  onSuccessNotice?.('Invite code copied.');
+                                  await navigator.clipboard.writeText(inviteLink(inv.invite_code));
+                                  onSuccessNotice?.('Invite link copied.');
                                 } catch (err) {
-                                  onError?.(err.message || 'Could not copy the invite code.');
+                                  onError?.(err.message || 'Could not copy the invite link.');
                                 }
                               }}
                               className="text-black/60 hover:text-black"
-                              title="Copy"
+                              title="Copy invite link"
                             >
                               <Copy className="w-3 h-3" />
                             </button>
