@@ -1,4 +1,5 @@
 import uuid
+from datetime import date, timedelta
 from decimal import Decimal
 
 import psycopg
@@ -7,10 +8,10 @@ from fastapi.testclient import TestClient
 
 from app.core.config import settings
 from app.core.db import get_pg_conn
-from app.core.exceptions import DomainError
+from app.core.exceptions import ConflictError, DomainError
 from app.core.security import create_access_token
 from app.main import app
-from app.repositories import chat_repo, expense_repo, trip_repo, voting_repo
+from app.repositories import chat_repo, expense_repo, inventory_repo, trip_repo
 from app.schemas.expense import ExpenseCreate
 from app.schemas.trip import ConstraintAdd, MemberAdd
 from app.services import ai_planner, expense_service, payment_service, trip_service
@@ -77,7 +78,7 @@ def test_expense_service_supports_shares_and_percentage_and_validates_members(mo
     }
 
     # Reject non-member user_id in exact_shares
-    with pytest.raises(DomainError, match="not a member"):
+    with pytest.raises(DomainError, match="must be a member"):
         expense_service.record_expense(
             ExpenseCreate(
                 trip_id=1,
@@ -90,7 +91,7 @@ def test_expense_service_supports_shares_and_percentage_and_validates_members(mo
         )
 
     # Reject percentage not summing to 100
-    with pytest.raises(DomainError, match="sum to 100"):
+    with pytest.raises(DomainError, match="not 100"):
         expense_service.record_expense(
             ExpenseCreate(
                 trip_id=1,
@@ -126,8 +127,8 @@ def test_payment_summary_excludes_settlements_from_booking_outstanding(monkeypat
         payment_repo,
         "list_trip_payments",
         lambda _tid: [
-            {"payment_id": 1, "user_id": 2, "amount_inr": 2500.0, "status": "CAPTURED", "purpose": "EXPENSE_SETTLEMENT"},
-            {"payment_id": 2, "user_id": 1, "amount_inr": 5000.0, "status": "CAPTURED", "purpose": "PER_MEMBER_SHARE"},
+            {"payment_id": 1, "user_id": 2, "amount_inr": 2500.0, "status": "CAPTURED", "purpose": "EXPENSE_SETTLEMENT", "itinerary_id": None},
+            {"payment_id": 2, "user_id": 1, "amount_inr": 5000.0, "status": "CAPTURED", "purpose": "PER_MEMBER_SHARE", "itinerary_id": 1},
         ],
     )
     summary = payment_service.get_trip_payment_summary(1)
@@ -185,7 +186,7 @@ def test_trip_authorization_guards(monkeypatch):
         )
 
     # Non-organizer cannot set constraints on behalf of another user
-    with pytest.raises(DomainError, match="organizer"):
+    with pytest.raises(DomainError, match="your own"):
         trip_service.add_constraint(
             1,
             ConstraintAdd(user_id=1, kind="DIET", value={"pref": "vegan"}, is_hard=True),
@@ -219,8 +220,8 @@ def test_db_regressions_grouped_overview_invite_accept_and_invariants():
             headers=h1,
             json={
                 "title": f"Regression Trip {suffix}",
-                "start_date": "2026-12-20",
-                "end_date": "2026-12-23",
+                "start_date": str(date.today() + timedelta(days=30)),
+                "end_date": str(date.today() + timedelta(days=33)),
                 "quorum_pct": 80,
                 "organizer_budget_ceiling": 20000,
                 "organizer_joining_city": "Bengaluru",
@@ -245,6 +246,15 @@ def test_db_regressions_grouped_overview_invite_accept_and_invariants():
 
         # Create itinerary + proposal (0 votes -> quorum not met)
         itin = client.post("/api/itineraries", headers=h1, json={"trip_id": trip_id, "summary": "Test Plan"}).json()
+        propose = {"trip_id": trip_id, "itinerary_id": itin["itinerary_id"]}
+        # An empty plan cannot go to a vote
+        assert client.post("/api/voting/proposals", headers=h1, json=propose).status_code == 400
+        day = date.today() + timedelta(days=30)
+        leg = client.post(f"/api/itineraries/{itin['itinerary_id']}/legs", headers=h1, json={
+            "kind": "ACTIVITY", "title": "City walk", "span_start": f"{day}T10:00:00+05:30", "span_end": f"{day}T11:00:00+05:30",
+            "est_cost_inr": 0, "participant_ids": [u1["user_id"], u2["user_id"]],
+        })
+        assert leg.status_code == 201, leg.text
         prop = client.post(
             "/api/voting/proposals",
             headers=h1,
@@ -298,3 +308,58 @@ def test_db_regressions_grouped_overview_invite_accept_and_invariants():
             conn.execute("DELETE FROM trip WHERE trip_id = %s", (trip_id,))
             conn.execute("DELETE FROM app_user WHERE user_id IN (%s, %s)", (u1["user_id"], u2["user_id"]))
             conn.commit()
+
+
+@pytest.mark.skipif(not _pg_ready(), reason="PostgreSQL is offline")
+def test_outsiders_cannot_link_a_chat_and_a_failed_hold_leaves_no_stop(monkeypatch):
+    from app.core.security import hash_password
+    from app.repositories import user_repo
+    from app.services import chat_plan_agent
+
+    suffix = uuid.uuid4().hex[:8]
+    with TestClient(app) as client:
+        users = [user_repo.create_user(f"{n}_{suffix}@yatra.local", n, "Delhi", hash_password("pass123")) for n in ("Owner", "Outsider")]
+        owner, outsider = ({"Authorization": f"Bearer {create_access_token(u['user_id'], u['email'], u['full_name'])}"} for u in users)
+        trip = client.post("/api/trips", headers=owner, json={
+            "title": f"Agra {suffix}", "start_date": str(date.today() + timedelta(days=30)), "end_date": str(date.today() + timedelta(days=33)),
+            "quorum_pct": 60, "organizer_budget_ceiling": 20000, "organizer_joining_city": "Delhi",
+        })
+        assert trip.status_code == 201, trip.text
+        trip_id = int(trip.json()["trip_id"])
+        try:
+            linked = client.post("/api/chat/conversations", headers=outsider, json={"kind": "GROUP", "title": "Sneaky", "trip_id": trip_id})
+            assert linked.status_code == 404
+
+            conv_id = int(chat_repo.get_trip_conversation(trip_id)["conversation_id"])
+
+            def ask(body):
+                res = client.post(f"/api/chat/conversations/{conv_id}/messages", headers=owner, json={"body": body})
+                assert res.status_code == 201, res.text
+                return res.json()
+
+            ask("@copilot plan a 4 day Agra trip by train")
+            plan = client.get(f"/api/itineraries/trip/{trip_id}/snapshot", headers=owner).json()["active_itinerary"]
+            for leg in plan["legs"]:
+                if leg["slot_id"]:
+                    client.delete(f"/api/itineraries/legs/{leg['leg_id']}", headers=owner)
+            card = ask("@copilot add Agra Fort")["plan_action"]
+            assert card and card["slot_id"]
+
+            def stops():
+                return len(client.get(f"/api/itineraries/trip/{trip_id}/snapshot", headers=owner).json()["active_itinerary"]["legs"])
+
+            before = stops()
+
+            def sold_out(*_args, **_kwargs):
+                raise ConflictError("There are not enough seats left for that.")
+
+            monkeypatch.setattr(inventory_repo, "create_hold", sold_out)
+            assert chat_plan_agent.inventory_repo is inventory_repo
+            res = client.post(f"/api/chat/plan-actions/{card['action_id']}/respond", headers=owner, json={"action": "CONFIRM"})
+            assert res.status_code == 409, res.text
+            assert stops() == before
+        finally:
+            with get_pg_conn() as conn:
+                conn.execute("DELETE FROM chat_conversation WHERE trip_id = %s", (trip_id,))
+                conn.execute("DELETE FROM trip WHERE trip_id = %s", (trip_id,))
+                conn.commit()

@@ -51,6 +51,7 @@ def test_trip_tabs_and_ticket_holds_are_scoped_by_membership():
             headers = [_headers(user["token"]) for user in owners]
             shared = _login(client, "aarush@yatra.local")
             shared_headers = _headers(shared["token"])
+            desk = _headers(_login(client, "operator@asi.gov.in")["token"])
 
             for index, auth in enumerate(headers):
                 response = client.post("/api/trips", headers=auth, json={
@@ -69,10 +70,12 @@ def test_trip_tabs_and_ticket_holds_are_scoped_by_membership():
                 assert itinerary.status_code == 201, itinerary.text
                 itinerary_id = itinerary.json()["itinerary_id"]
                 start, end = "2027-08-02T10:00:00+05:30", "2027-08-02T11:00:00+05:30"
-                slot = client.post("/api/inventory/slots", headers=auth, json={
+                new_slot = {
                     "poi_id": 3, "circuit": f"Trip scope test {trip_id}", "window_start": start,
                     "window_end": end, "capacity_total": 5, "price_inr": 600,
-                })
+                }
+                assert client.post("/api/inventory/slots", headers=auth, json=new_slot).status_code == 403  # travellers cannot
+                slot = client.post("/api/inventory/slots", headers=desk, json=new_slot)
                 assert slot.status_code == 201, slot.text
                 slot_id = slot.json()["slot_id"]
                 slots.append(slot_id)
@@ -172,9 +175,9 @@ def test_goal3_payment_lifecycle_hmac_saga_and_settlement(monkeypatch):
             snap = client.get(f"/api/itineraries/trip/{trip_id}/snapshot", headers=h1).json()
             itin_id = snap["active_itinerary"]["itinerary_id"]
             attraction = next(leg for leg in snap["active_itinerary"]["legs"] if leg["kind"] == "ATTRACTION")
-            slot_start = "2027-07-11T10:00:00+05:30"
-            slot_end = "2027-07-11T11:00:00+05:30"
-            slot = client.post("/api/inventory/slots", headers=h1, json={
+            slot_start = "2027-07-12T20:00:00+05:30"
+            slot_end = "2027-07-12T21:00:00+05:30"
+            slot = client.post("/api/inventory/slots", headers=_headers(_login(client, "operator@asi.gov.in")["token"]), json={
                 "poi_id": 3, "circuit": f"Payment test {trip_id}", "window_start": slot_start,
                 "window_end": slot_end, "capacity_total": 2, "price_inr": 600,
             })
@@ -318,7 +321,8 @@ def test_goal3_payment_lifecycle_hmac_saga_and_settlement(monkeypatch):
             assert s_ver.json()["expense"] is not None
 
             fin_after = client.get(f"/api/expenses/trip/{trip_id}", headers=h1).json()
-            assert fin_after["settlements"] == []
+            # The manual expense is settled; only the half of the group booking is still owed.
+            assert [t["amount_inr"] for t in fin_after["settlements"]] == [round(expected_total / 2, 2)]
 
             # 5) Summary & Refund lifecycle
             assert client.get(f"/api/payments/trip/{trip_id}").status_code == 401
@@ -381,3 +385,130 @@ def test_goal3_payment_lifecycle_hmac_saga_and_settlement(monkeypatch):
             )
     finally:
         _cleanup(created_trips, created_convs, created_slots)
+
+
+def test_booking_payments_show_up_in_expenses_and_leave_on_refund(monkeypatch):
+    monkeypatch.setattr(settings, "razorpay_key_id", "")
+    monkeypatch.setattr(settings, "razorpay_key_secret", "")
+    monkeypatch.setattr(settings, "allow_sandbox_fallback", True)
+    trips: list[int] = []
+    try:
+        with TestClient(app) as client:
+            u1 = _login(client, "dilraj@yatra.local")
+            u2 = _login(client, "arya@yatra.local")
+            h1 = _headers(u1["token"])
+            trip_id = client.post("/api/trips", headers=h1, json={
+                "title": "Pytest booking ledger", "start_date": "2027-09-01", "end_date": "2027-09-03",
+            }).json()["trip_id"]
+            trips.append(trip_id)
+            client.post(f"/api/trips/{trip_id}/members", headers=h1, json={
+                "user_id": u2["user"]["user_id"], "role": "MEMBER", "budget_ceiling": 20000, "joining_city": "Bengaluru",
+            })
+            itin_id = client.post("/api/itineraries", headers=h1, json={"trip_id": trip_id, "summary": "Plan"}).json()["itinerary_id"]
+            leg = client.post(f"/api/itineraries/{itin_id}/legs", headers=h1, json={
+                "kind": "ACTIVITY", "title": "Walk", "est_cost_inr": 1000,
+                "span_start": "2027-09-01T10:00:00+05:30", "span_end": "2027-09-01T11:00:00+05:30",
+            })
+            assert leg.status_code == 201, leg.text
+
+            def finances() -> tuple[list[float], dict[int, float]]:
+                data = client.get(f"/api/expenses/trip/{trip_id}", headers=h1).json()
+                return (
+                    [float(e["amount"]) for e in data["expenses"]],
+                    {b["user_id"]: float(b["net_balance_inr"]) for b in data["balances"]},
+                )
+
+            def pay(purpose: str, ref: str) -> int:
+                order = client.post("/api/payments/orders", headers=h1, json={
+                    "trip_id": trip_id, "itinerary_id": itin_id, "purpose": purpose,
+                })
+                assert order.status_code == 201, order.text
+                order_id = order.json()["order_id"]
+                done = client.post("/api/payments/verify", headers=h1, json={
+                    "razorpay_order_id": order_id, "razorpay_payment_id": ref,
+                    "razorpay_signature": compute_razorpay_signature(order_id, ref), "execute_booking": True,
+                })
+                assert done.status_code == 200, done.text
+                return done.json()["payment"]["payment_id"]
+
+            me, other = u1["user"]["user_id"], u2["user"]["user_id"]
+
+            # Nobody pays before the group has agreed.
+            early = client.post("/api/payments/orders", headers=h1, json={
+                "trip_id": trip_id, "itinerary_id": itin_id, "purpose": "PER_MEMBER_SHARE",
+            })
+            assert early.status_code == 409
+
+            proposal = client.post("/api/voting/proposals", headers=h1, json={"trip_id": trip_id, "itinerary_id": itin_id}).json()
+            for auth in (h1, _headers(u2["token"])):
+                client.post(f"/api/voting/proposals/{proposal['proposal_id']}/vote", headers=auth, json={"choice": "APPROVE"})
+            approved = client.post(f"/api/voting/itineraries/{itin_id}/approve", headers=h1)
+            assert approved.status_code == 200, approved.text
+
+            # Paying only your own share is listed, nobody owes anybody, and nothing is booked yet.
+            pay("PER_MEMBER_SHARE", f"pay_share_{trip_id}")
+            amounts, balances = finances()
+            assert amounts == [500.0]
+            assert balances[me] == 0 and balances[other] == 0
+            assert client.get(f"/api/itineraries/trip/{trip_id}", headers=h1).json()[0]["status"] == "APPROVED"
+
+            # A booking that fails part-way is undone, and the money already paid stays put.
+            rehearsal = client.post("/api/saga/execute", headers=h1, json={"itinerary_id": itin_id, "simulate_failure_at": "PAYMENT"})
+            assert rehearsal.status_code == 200, rehearsal.text
+            assert rehearsal.json()["saga"]["state"] == "ROLLED_BACK"
+            assert finances()[0] == [500.0]
+
+            # Covering the rest pays only for the other member, who then owes it, and books the trip.
+            booking = pay("ITINERARY_BOOKING", f"pay_group_{trip_id}")
+            amounts, balances = finances()
+            assert sorted(amounts) == [500.0, 500.0]
+            assert balances[me] == 500.0 and balances[other] == -500.0
+            assert client.get(f"/api/itineraries/trip/{trip_id}", headers=h1).json()[0]["status"] == "CONFIRMED"
+
+            log = client.get(f"/api/audit/postgres-log?trip_id={trip_id}", headers=h1).json()
+            assert {"itinerary", "payment", "saga_step"} <= {row["table_name"] for row in log}
+
+            refund = client.post(f"/api/payments/{booking}/refund", headers=h1, json={"reason": "test"})
+            assert refund.status_code == 200, refund.text
+            # Refunding a booked trip cancels it, so everyone gets their money back.
+            amounts, balances = finances()
+            assert amounts == []
+            assert balances[me] == 0 and balances[other] == 0
+            assert client.get(f"/api/itineraries/trip/{trip_id}", headers=h1).json()[0]["status"] == "APPROVED"
+    finally:
+        _cleanup(trips, [])
+
+
+def test_only_the_person_who_owes_can_settle(monkeypatch):
+    monkeypatch.setattr(settings, "razorpay_key_id", "")
+    monkeypatch.setattr(settings, "razorpay_key_secret", "")
+    monkeypatch.setattr(settings, "allow_sandbox_fallback", True)
+    trips: list[int] = []
+    try:
+        with TestClient(app) as client:
+            u1 = _login(client, "dilraj@yatra.local")
+            u2 = _login(client, "arya@yatra.local")
+            h1, h2 = _headers(u1["token"]), _headers(u2["token"])
+            owed, debtor = u1["user"]["user_id"], u2["user"]["user_id"]
+            trip_id = client.post("/api/trips", headers=h1, json={
+                "title": "Pytest settle", "start_date": "2027-10-01", "end_date": "2027-10-03",
+            }).json()["trip_id"]
+            trips.append(trip_id)
+            client.post(f"/api/trips/{trip_id}/members", headers=h1, json={
+                "user_id": debtor, "role": "MEMBER", "budget_ceiling": 20000, "joining_city": "Bengaluru",
+            })
+            added = client.post("/api/expenses", headers=h1, json={
+                "trip_id": trip_id, "payer_id": owed, "description": "Lunch", "amount": 200,
+            })
+            assert added.status_code == 201, added.text
+
+            def settle(auth: dict, payee: int) -> int:
+                return client.post("/api/payments/orders", headers=auth, json={
+                    "trip_id": trip_id, "amount_inr": 100, "purpose": "EXPENSE_SETTLEMENT", "payee_user_id": payee,
+                }).status_code
+
+            assert settle(h1, owed) == 400  # the person owed cannot "pay" the debt to themselves
+            assert settle(h1, debtor) == 400  # nor pay someone they do not owe
+            assert settle(h2, owed) == 201
+    finally:
+        _cleanup(trips, [])

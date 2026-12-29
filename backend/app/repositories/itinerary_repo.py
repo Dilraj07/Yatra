@@ -1,8 +1,23 @@
 import json
+import math
 from datetime import datetime
 from typing import Any
 
 from app.core.db import get_pg_conn
+from app.repositories import trip_repo, voting_repo
+
+
+_LEGS_SQL = (
+    "SELECT il.leg_id, il.itinerary_id, il.poi_id, il.slot_id, il.seq, il.kind, il.title, "
+    "lower(il.span) AS span_start, upper(il.span) AS span_end, il.est_cost_inr, il.supplier_meta, "
+    "COALESCE(json_agg(json_build_object('user_id', u.user_id, 'full_name', u.full_name)) "
+    "FILTER (WHERE u.user_id IS NOT NULL), '[]') AS participants "
+    "FROM itinerary_leg il "
+    "LEFT JOIN leg_participant lp ON lp.leg_id = il.leg_id "
+    "LEFT JOIN app_user u ON u.user_id = lp.user_id "
+    "WHERE il.itinerary_id = %s "
+    "GROUP BY il.leg_id ORDER BY lower(il.span), il.seq"
+)
 
 
 def list_trip_itineraries(trip_id: int) -> list[dict[str, Any]]:
@@ -11,18 +26,7 @@ def list_trip_itineraries(trip_id: int) -> list[dict[str, Any]]:
             cur.execute("SELECT * FROM itinerary WHERE trip_id = %s ORDER BY version DESC", (trip_id,))
             itins = cur.fetchall()
             for it in itins:
-                cur.execute(
-                    "SELECT il.leg_id, il.itinerary_id, il.poi_id, il.slot_id, il.seq, il.kind, il.title, "
-                    "lower(il.span) AS span_start, upper(il.span) AS span_end, il.est_cost_inr, il.supplier_meta, "
-                    "COALESCE(json_agg(json_build_object('user_id', u.user_id, 'full_name', u.full_name)) "
-                    "FILTER (WHERE u.user_id IS NOT NULL), '[]') AS participants "
-                    "FROM itinerary_leg il "
-                    "LEFT JOIN leg_participant lp ON lp.leg_id = il.leg_id "
-                    "LEFT JOIN app_user u ON u.user_id = lp.user_id "
-                    "WHERE il.itinerary_id = %s "
-                    "GROUP BY il.leg_id ORDER BY il.seq ASC",
-                    (it["itinerary_id"],),
-                )
+                cur.execute(_LEGS_SQL, (it["itinerary_id"],))
                 it["legs"] = cur.fetchall()
             return itins
 
@@ -34,7 +38,7 @@ def get_itinerary(itinerary_id: int) -> dict[str, Any] | None:
             itin = cur.fetchone()
             if not itin:
                 return None
-            cur.execute("SELECT * FROM itinerary_leg WHERE itinerary_id = %s ORDER BY seq ASC", (itinerary_id,))
+            cur.execute(_LEGS_SQL, (itinerary_id,))
             itin["legs"] = cur.fetchall()
             return itin
 
@@ -42,6 +46,7 @@ def get_itinerary(itinerary_id: int) -> dict[str, Any] | None:
 def create_itinerary(trip_id: int, summary: str) -> dict[str, Any]:
     with get_pg_conn() as conn:
         with conn.cursor() as cur:
+            trip_repo.ensure_open(cur, trip_id)
             cur.execute(
                 "SELECT COALESCE(MAX(version), 0) + 1 AS next_ver FROM itinerary WHERE trip_id = %s",
                 (trip_id,),
@@ -71,6 +76,7 @@ def add_leg_with_participants(
 ) -> dict[str, Any]:
     with get_pg_conn() as conn:
         with conn.cursor() as cur:
+            voting_repo.reopen_after_edit(cur, itinerary_id)
             cur.execute(
                 "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM itinerary_leg WHERE itinerary_id = %s",
                 (itinerary_id,),
@@ -103,6 +109,16 @@ def add_leg_with_participants(
                 )
             conn.commit()
             return leg
+
+
+def add_leg_participant(leg_id: int, user_id: int) -> dict[str, Any]:
+    with get_pg_conn() as conn:
+        row = conn.execute(
+            "INSERT INTO leg_participant (leg_id, user_id) VALUES (%s, %s) RETURNING leg_id, user_id, trip_id",
+            (leg_id, user_id),
+        ).fetchone()
+        conn.commit()
+        return row
 
 
 def get_leg(leg_id: int) -> dict[str, Any] | None:
@@ -145,6 +161,7 @@ def update_leg(leg_id: int, fields: dict[str, Any]) -> dict[str, Any] | None:
                 params.extend([s_start, s_end])
             if not sets:
                 return existing
+            voting_repo.reopen_after_edit(cur, existing["itinerary_id"])
             params.append(leg_id)
             cur.execute(
                 f"UPDATE itinerary_leg SET {', '.join(sets)} WHERE leg_id = %s "
@@ -160,6 +177,12 @@ def update_leg(leg_id: int, fields: dict[str, Any]) -> dict[str, Any] | None:
 def delete_leg(leg_id: int) -> dict[str, Any] | None:
     with get_pg_conn() as conn:
         with conn.cursor() as cur:
+            cur.execute("SELECT itinerary_id FROM itinerary_leg WHERE leg_id = %s", (leg_id,))
+            found = cur.fetchone()
+            if not found:
+                return None
+            voting_repo.reopen_after_edit(cur, found["itinerary_id"])
+            # Release any active holds linked to this leg first so slot_sync trigger frees seats
             cur.execute(
                 "UPDATE slot_hold SET state = 'RELEASED' "
                 "WHERE leg_id = %s AND state = 'HELD'",
@@ -175,34 +198,43 @@ def delete_leg(leg_id: int) -> dict[str, Any] | None:
             return deleted
 
 
+def pick_active_itinerary(itins: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The plan that counts right now: booked, else approved, else the newest version."""
+    for status in ("CONFIRMED", "APPROVED"):
+        match = next((i for i in itins if i.get("status") == status), None)
+        if match:
+            return match
+    return itins[0] if itins else None
+
+
 def get_trip_plan_snapshot(trip_id: int) -> dict[str, Any]:
     """Consolidated trip plan state: active itinerary, legs, holds, group acceptance, and readiness."""
-    from app.repositories import inventory_repo, trip_repo, voting_repo
+    from app.repositories import inventory_repo
 
     trip_data = trip_repo.get_trip_detail(trip_id) or {}
     trip = trip_data.get("trip") or trip_repo.get_trip(trip_id) or {"trip_id": trip_id, "title": f"Trip #{trip_id}"}
     members = trip_data.get("members") or []
     member_count = len(members)
     budget_ceilings = [float(m["budget_ceiling"]) for m in members if m.get("budget_ceiling") is not None]
-    group_budget_ceiling = min(budget_ceilings) * max(1, member_count) if budget_ceilings else None
+    if trip.get("group_budget_inr"):
+        group_budget_ceiling = float(trip["group_budget_inr"])
+    else:
+        # Costs are split equally, so the tightest personal ceiling limits the whole group.
+        group_budget_ceiling = min(budget_ceilings) * max(1, member_count) if budget_ceilings else None
 
     itins = list_trip_itineraries(trip_id)
-    active_itin = next((i for i in itins if i.get("status") in ("CONFIRMED", "APPROVED")), None) or (itins[0] if itins else None)
+    active_itin = pick_active_itinerary(itins)
     legs = active_itin.get("legs", []) if active_itin else []
 
     all_holds = inventory_repo.list_trip_holds(trip_id)
     leg_ids = {int(l["leg_id"]) for l in legs if l.get("leg_id")}
-    trip_hold_ids: set[int] = set()
-    try:
-        with get_pg_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT hold_id FROM chat_plan_action WHERE trip_id = %s AND hold_id IS NOT NULL",
-                    (trip_id,),
-                )
-                trip_hold_ids = {int(r["hold_id"]) for r in cur.fetchall()}
-    except Exception:
-        pass
+    with get_pg_conn() as conn:
+        trip_hold_ids = {
+            int(r["hold_id"])
+            for r in conn.execute(
+                "SELECT hold_id FROM chat_plan_action WHERE trip_id = %s AND hold_id IS NOT NULL", (trip_id,)
+            ).fetchall()
+        }
     leg_holds = [
         h for h in all_holds
         if (h.get("leg_id") and int(h["leg_id"]) in leg_ids) or int(h["hold_id"]) in trip_hold_ids
@@ -213,22 +245,17 @@ def get_trip_plan_snapshot(trip_id: int) -> dict[str, Any]:
     active_prop = None
     if active_itin:
         active_prop = next((p for p in proposals if int(p["itinerary_id"]) == int(active_itin["itinerary_id"])), None)
-    if not active_prop and proposals:
-        active_prop = proposals[0]
-
-    import math
 
     votes = active_prop.get("votes", []) if active_prop else []
     approve_count = sum(1 for v in votes if v.get("choice") == "APPROVE")
     reject_count = sum(1 for v in votes if v.get("choice") == "REJECT")
-    quorum_pct = int(trip.get("quorum_pct") or 100)
-    required_votes = math.ceil((member_count * quorum_pct) / 100.0) if member_count > 0 else 1
-    quorum_met = bool(
-        member_count > 0 and active_prop and approve_count >= required_votes and reject_count == 0
-    )
     all_members_accepted = bool(
         member_count > 0 and active_prop and approve_count >= member_count and reject_count == 0
     )
+    required_votes = int(active_prop["required_votes"]) if active_prop else math.ceil(
+        member_count * float(trip.get("quorum_pct") or 100) / 100
+    )
+    quorum_met = bool(active_prop and approve_count >= required_votes)
 
     total_cost_inr = round(sum(float(l.get("est_cost_inr") or 0) for l in legs), 2)
     spots_count = sum(1 for l in legs if l.get("kind") in ("ATTRACTION", "ACTIVITY"))
@@ -243,21 +270,19 @@ def get_trip_plan_snapshot(trip_id: int) -> dict[str, Any]:
         next_step = "Trip plan is confirmed and booked."
     elif itin_status == "APPROVED":
         approval_status = "APPROVED"
-        next_step = "Approval quorum met. Ready to execute booking."
+        next_step = "The group approved this plan. Pay to book it."
     elif quorum_met:
-        approval_status = "ALL_ACCEPTED" if all_members_accepted else "QUORUM_MET"
-        next_step = f"Quorum met ({approve_count}/{required_votes}, {quorum_pct}%). Click Confirm Plan to lock approval."
+        approval_status = "QUORUM_MET"
+        next_step = "Enough members approved. Press Finish vote to lock it in."
     elif active_prop:
         approval_status = "VOTING"
-        remaining = max(0, required_votes - approve_count)
-        next_step = (
-            f"Waiting for {remaining} more approval(s) ({approve_count}/{required_votes} needed, {quorum_pct}% quorum)."
-            if reject_count == 0
-            else f"{reject_count} member(s) rejected; update spots and re-vote."
-        )
+        if member_count - reject_count < required_votes:
+            next_step = f"{reject_count} member(s) rejected this plan. Change it and vote again."
+        else:
+            next_step = f"Waiting for {required_votes - approve_count} more approval(s) ({approve_count} of {required_votes} needed)."
     else:
         approval_status = "DRAFT"
-        next_step = "Send plan for group approval once spots look good."
+        next_step = "Start a vote when the plan looks good."
 
     return {
         "trip": trip,
@@ -277,12 +302,11 @@ def get_trip_plan_snapshot(trip_id: int) -> dict[str, Any]:
             "active_holds_count": len(active_holds),
             "total_cost_inr": total_cost_inr,
             "member_count": member_count,
-            "quorum_pct": quorum_pct,
-            "required_votes": required_votes,
             "approve_count": approve_count,
             "reject_count": reject_count,
-            "quorum_met": quorum_met,
             "all_members_accepted": all_members_accepted,
+            "required_votes": required_votes,
+            "quorum_met": quorum_met,
             "approval_status": approval_status,
             "is_bookable": itin_status in ("APPROVED", "CONFIRMED"),
             "next_step": next_step,

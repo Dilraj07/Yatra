@@ -11,16 +11,37 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.core.config import settings
-from app.core.db import close_db, get_pg_conn, init_db
+from app.core.db import close_db, get_pg_conn, init_db, publish_demo_slots
 from app.core.exceptions import DomainError, domain_error_handler, psycopg_error_handler
 from app.routers import audit, auth, chat, chat_realtime, expenses, inventory, itineraries, payments, radar, saga, trips, voting
+from app.repositories import inventory_repo
+from app.services import saga_engine
 from app.services.realtime_manager import realtime_manager
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
+# httpx logs every request URL at INFO, and search URLs carry the API key.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("yatra.api")
 
 
 _draining = False
+
+
+UPKEEP_INTERVAL_SECS = 60
+
+
+async def _upkeep_loop() -> None:
+    """Free seats whose reservation ran out, and close bookings cut off by a restart."""
+    while True:
+        try:
+            expired = await asyncio.to_thread(inventory_repo.expire_stale_holds)
+            closed = await asyncio.to_thread(saga_engine.close_abandoned_sagas)
+            await asyncio.to_thread(publish_demo_slots)
+            if expired or closed:
+                logger.info("Upkeep: %d holds expired, %d abandoned bookings closed.", len(expired), closed)
+        except Exception as exc:
+            logger.warning("Upkeep skipped: %s", exc)
+        await asyncio.sleep(UPKEEP_INTERVAL_SECS)
 
 
 @asynccontextmanager
@@ -30,8 +51,10 @@ async def lifespan(_app: FastAPI):
     init_db()
     realtime_manager.set_loop(asyncio.get_running_loop())
     logger.info("Yatra backend initialized (PostgreSQL pool + realtime hub).")
+    upkeep = asyncio.create_task(_upkeep_loop())
     yield
     _draining = True
+    upkeep.cancel()
     close_db()
     logger.info("Yatra backend connections closed.")
 

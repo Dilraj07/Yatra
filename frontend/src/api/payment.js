@@ -1,104 +1,31 @@
-import React from 'react';
-import { createRoot } from 'react-dom/client';
-import { apiUrl } from './client';
-import SandboxCheckoutModal from '../components/SandboxCheckoutModal';
+import { apiRequest } from './client';
 
 /**
- * Yatra Payment Gateway Service
- *
- * Uses official Razorpay Checkout when server credentials are configured.
- * In sandbox fallback mode, mounts an XSS-safe React modal (SandboxCheckoutModal)
- * and verifies HMAC-SHA256 signatures against /api/payments/verify.
+ * Checkout. With Razorpay keys on the server this opens Razorpay's own window.
+ * Without them it opens a clearly labelled practice checkout, where no money moves.
+ * The server decides the amount and checks every receipt before anything is recorded.
  */
-
-let activeModalRoot = null;
-let activeModalHost = null;
-
-function unmountSandboxModal() {
-  if (activeModalRoot) {
-    try {
-      activeModalRoot.unmount();
-    } catch {
-      // ignore
-    }
-    activeModalRoot = null;
-  }
-  if (activeModalHost) {
-    activeModalHost.remove();
-    activeModalHost = null;
-  }
-}
-
-async function computeHmacSha256(secret, message) {
-  if (typeof window !== 'undefined' && window.crypto?.subtle) {
-    const enc = new TextEncoder();
-    const key = await window.crypto.subtle.importKey(
-      'raw',
-      enc.encode(secret),
-      { name: 'HMAC', hash: 'SHA-256' },
-      false,
-      ['sign']
-    );
-    const sigBuf = await window.crypto.subtle.sign('HMAC', key, enc.encode(message));
-    return Array.from(new Uint8Array(sigBuf))
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join('');
-  }
-  throw new Error('Web Crypto API is required for sandbox HMAC signing.');
-}
-
-async function paymentApiRequest(path, body) {
-  const token = localStorage.getItem('yatra_token');
-  if (!token) throw new Error('Sign in to start checkout.');
-  const res = await fetch(apiUrl(path), {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(body),
-  });
-  const text = await res.text();
-  let data = null;
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = { detail: text };
-    }
-  }
-  if (!res.ok) {
-    const msg =
-      typeof data?.detail === 'string'
-        ? data.detail
-        : data?.detail?.message || data?.message || `Payment request failed (${res.status})`;
-    const err = new Error(msg);
-    err.status = res.status;
-    throw err;
-  }
-  return data;
-}
-
 export async function openRazorpayCheckout({
   amountInr,
   title,
   description,
-  customerName = 'Traveler',
-  customerEmail = '',
-  tripId = null,
+  customerName,
+  customerEmail,
+  tripId,
   itineraryId = null,
   conversationId = null,
   purpose = 'ITINERARY_BOOKING',
   payeeUserId = null,
-  executeBooking = true,
   onSuccess,
   onFailure,
   onDismiss,
 }) {
-  let backendOrder = null;
-  if (tripId) {
-    try {
-      backendOrder = await paymentApiRequest('/api/payments/orders', {
+  const executeBooking = purpose === 'ITINERARY_BOOKING';
+  let order;
+  try {
+    order = await apiRequest('/api/payments/orders', {
+      method: 'POST',
+      body: JSON.stringify({
         trip_id: Number(tripId),
         itinerary_id: itineraryId ? Number(itineraryId) : null,
         conversation_id: conversationId ? Number(conversationId) : null,
@@ -106,134 +33,131 @@ export async function openRazorpayCheckout({
         purpose,
         description: description || title || '',
         payee_user_id: payeeUserId ? Number(payeeUserId) : null,
-      });
-    } catch (err) {
-      onFailure?.({ code: 'ORDER_ERROR', description: err.message });
-      return;
-    }
-  }
-
-  if (backendOrder && !backendOrder.sandbox_mode) {
-    if (!window.Razorpay) {
-      onFailure?.({ description: 'Razorpay Checkout could not load. Check your connection and try again.' });
-      return;
-    }
-    try {
-      const checkout = new window.Razorpay({
-        key: backendOrder.key_id,
-        order_id: backendOrder.order_id,
-        amount: backendOrder.amount_paise,
-        currency: backendOrder.currency,
-        name: backendOrder.gateway_mode === 'test' ? 'Yatra · Razorpay Test Mode' : 'Yatra',
-        description: description || title,
-        prefill: backendOrder.gateway_mode === 'test' ? {} : { name: customerName, email: customerEmail },
-        modal: { ondismiss: onDismiss },
-        handler: async (receipt) => {
-          let result;
-          try {
-            result = await paymentApiRequest('/api/payments/verify', {
-              ...receipt,
-              execute_booking: executeBooking,
-            });
-          } catch (err) {
-            onFailure?.({ description: err.message });
-            return;
-          }
-          onSuccess?.({
-            payment_id: receipt.razorpay_payment_id,
-            order_id: backendOrder.order_id,
-            amount_inr: backendOrder.amount_inr,
-            verified_by_backend: true,
-            backend_result: result,
-            gateway_mode: backendOrder.gateway_mode,
-          });
-        },
-      });
-      checkout.on('payment.failed', (response) => {
-        onFailure?.({ description: response.error?.description || 'Razorpay declined this payment attempt.' });
-      });
-      checkout.open();
-    } catch (err) {
-      onFailure?.({ description: err.message || 'Could not open Razorpay Checkout.' });
-    }
+      }),
+    });
+  } catch (err) {
+    onFailure?.({ description: err.message, pgDetail: err.pgDetail });
     return;
   }
 
-  unmountSandboxModal();
-  const host = document.createElement('div');
-  host.id = 'yatra-payment-modal-root';
-  document.body.appendChild(host);
-  const root = createRoot(host);
-  activeModalHost = host;
-  activeModalRoot = root;
-
-  const handleConfirm = async (methodName, prefix) => {
-    const randSuffix = Math.random().toString(36).substring(2, 10).toUpperCase();
-    const paymentId = `${prefix}${randSuffix}`;
-    const orderId = backendOrder?.order_id || `order_rzp_${randSuffix}`;
-    const secret = backendOrder?.sandbox_hmac_key || 'yatra_rzp_test';
-    let verifiedPayload = null;
-    let signature = '';
-
+  async function verify(receipt, method) {
     try {
-      signature = await computeHmacSha256(secret, `${orderId}|${paymentId}`);
-      if (backendOrder?.order_id) {
-        verifiedPayload = await paymentApiRequest('/api/payments/verify', {
-          razorpay_order_id: orderId,
-          razorpay_payment_id: paymentId,
-          razorpay_signature: signature,
-          payment_method: methodName,
-          execute_booking: executeBooking,
-        });
-      }
+      const result = await apiRequest('/api/payments/verify', {
+        method: 'POST',
+        body: JSON.stringify({ ...receipt, payment_method: method, execute_booking: executeBooking }),
+      });
+      await onSuccess?.({
+        payment_id: receipt.razorpay_payment_id,
+        amount_inr: order.amount_inr,
+        backend_result: result,
+        gateway_mode: order.gateway_mode,
+      });
     } catch (err) {
-      unmountSandboxModal();
-      onFailure?.({ code: 'VERIFY_FAILED', description: err.message || 'Payment verification failed.' });
-      return;
+      onFailure?.({ description: err.message, pgDetail: err.pgDetail });
     }
+  }
 
-    unmountSandboxModal();
-    onSuccess?.({
-      payment_id: paymentId,
-      order_id: orderId,
-      signature,
-      amount_inr: backendOrder?.amount_inr ?? amountInr,
-      method: methodName,
-      verified_by_backend: Boolean(verifiedPayload),
-      backend_result: verifiedPayload,
-    });
+  const decline = (reason) =>
+    apiRequest('/api/payments/fail', {
+      method: 'POST',
+      body: JSON.stringify({ razorpay_order_id: order.order_id, reason }),
+    }).catch(() => {});
+
+  if (order.sandbox_mode) {
+    openPracticeCheckout({ order, title, verify, decline, onFailure, onDismiss });
+    return;
+  }
+
+  if (!window.Razorpay) {
+    onFailure?.({ description: 'Razorpay could not load. Check your connection and try again.' });
+    return;
+  }
+  const isTest = order.gateway_mode === 'test';
+  const checkout = new window.Razorpay({
+    key: order.key_id,
+    order_id: order.order_id,
+    amount: order.amount_paise,
+    currency: order.currency,
+    name: isTest ? 'Yatra (test payment)' : 'Yatra',
+    description: description || title,
+    prefill: isTest ? {} : { name: customerName, email: customerEmail },
+    modal: { ondismiss: onDismiss },
+    handler: (receipt) => verify(receipt, 'RAZORPAY'),
+  });
+  // Razorpay keeps its window open after a decline so the person can try another method.
+  checkout.on('payment.failed', (response) => {
+    onFailure?.({ description: response.error?.description || 'Razorpay declined this payment.' });
+  });
+  checkout.open();
+}
+
+async function practiceSignature(secret, message) {
+  if (!window.crypto?.subtle) throw new Error('Practice checkout needs a page served from localhost or https.');
+  const enc = new TextEncoder();
+  const key = await window.crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const bytes = await window.crypto.subtle.sign('HMAC', key, enc.encode(message));
+  return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function openPracticeCheckout({ order, title, verify, decline, onFailure, onDismiss }) {
+  document.getElementById('yatra-practice-checkout')?.remove();
+  const dialog = document.createElement('dialog');
+  dialog.id = 'yatra-practice-checkout';
+  dialog.className = 'w-full max-w-sm m-auto rounded-2xl border border-hairline p-6 text-black shadow-2xl backdrop:bg-black/60';
+  dialog.innerHTML = `
+    <h2 class="text-lg font-bold">Practice checkout</h2>
+    <p class="mt-1 text-xs text-black/60">No real money moves. Add Razorpay test keys on the server to use Razorpay's own window.</p>
+    <p data-title class="mt-4 text-sm font-semibold"></p>
+    <p data-amount class="text-3xl font-bold"></p>
+    <label class="mt-4 block text-xs font-semibold">Pay with
+      <select data-method class="field-input mt-1">
+        <option value="UPI (practice)">UPI</option>
+        <option value="Card (practice)">Card</option>
+        <option value="Net banking (practice)">Net banking</option>
+      </select>
+    </label>
+    <div class="mt-5 grid gap-2">
+      <button type="button" data-pay class="btn-success w-full">Approve payment</button>
+      <button type="button" data-decline class="btn-secondary w-full">Decline payment</button>
+      <button type="button" data-cancel class="py-1 text-xs text-black/60 underline">Cancel</button>
+    </div>`;
+  const part = (name) => dialog.querySelector(`[data-${name}]`);
+  part('title').textContent = title || 'Trip payment';
+  part('amount').textContent = `₹${Number(order.amount_inr).toLocaleString('en-IN')}`;
+
+  const close = () => {
+    dialog.close();
+    dialog.remove();
   };
-
-  const handleFail = async (reason) => {
-    unmountSandboxModal();
-    if (backendOrder?.order_id) {
-      try {
-        await paymentApiRequest('/api/payments/fail', {
-          razorpay_order_id: backendOrder.order_id,
-          reason,
-        });
-      } catch {
-        // ignore network error on simulated decline reporting
-      }
+  part('pay').onclick = async () => {
+    part('pay').disabled = true;
+    part('decline').disabled = true;
+    part('pay').textContent = 'Checking payment…';
+    const paymentId = `pay_practice_${crypto.randomUUID?.().slice(0, 12) || Date.now()}`;
+    try {
+      const signature = await practiceSignature(order.sandbox_hmac_key, `${order.order_id}|${paymentId}`);
+      await verify(
+        { razorpay_order_id: order.order_id, razorpay_payment_id: paymentId, razorpay_signature: signature },
+        part('method').value
+      );
+    } catch (err) {
+      onFailure?.({ description: err.message });
     }
-    onFailure?.({ code: 'PAYMENT_DECLINED', description: reason });
+    close();
   };
-
-  const handleDismiss = () => {
-    unmountSandboxModal();
+  part('decline').onclick = async () => {
+    close();
+    await decline('Declined in practice checkout');
+    onFailure?.({ description: 'Payment declined. Nothing was charged or booked.' });
+  };
+  part('cancel').onclick = () => {
+    close();
     onDismiss?.();
   };
-
-  root.render(
-    React.createElement(SandboxCheckoutModal, {
-      amountInr: backendOrder?.amount_inr ?? amountInr,
-      title,
-      description,
-      customerName,
-      customerEmail,
-      onConfirm: handleConfirm,
-      onFail: handleFail,
-      onDismiss: handleDismiss,
-    })
-  );
+  dialog.addEventListener('cancel', () => {
+    dialog.remove();
+    onDismiss?.();
+  });
+  document.body.appendChild(dialog);
+  dialog.showModal();
 }

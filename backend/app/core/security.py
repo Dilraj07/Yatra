@@ -128,3 +128,12 @@ def get_optional_user(
         return decode_access_token(credentials.credentials)
     except HTTPException:
         return None
+
+
+def require_operator(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    """Only site operators may publish monuments and ticket slots."""
+    from app.repositories import user_repo
+
+    if not user_repo.is_operator(int(user.get("user_id") or user["sub"])):
+        raise HTTPException(status_code=403, detail={"error_code": "FORBIDDEN", "message": "Only a site operator can do this."})
+    return user

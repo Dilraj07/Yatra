@@ -1,13 +1,9 @@
 import json
-import logging
 from datetime import date, timedelta
 from typing import Any
 
-import psycopg
-
 from app.core.db import get_pg_conn
-
-logger = logging.getLogger("yatra.trip_repo")
+from app.core.exceptions import ConflictError, NotFoundError
 
 
 def list_trips(user_id: int) -> list[dict[str, Any]]:
@@ -15,7 +11,7 @@ def list_trips(user_id: int) -> list[dict[str, Any]]:
         return conn.execute(
                     "SELECT t.trip_id, t.organizer_id, u.full_name AS organizer_name, t.title, "
                     "lower(t.travel_window) AS start_date, upper(t.travel_window) - 1 AS end_date, "
-                    "t.quorum_pct, t.status, t.created_at, "
+                    "t.quorum_pct, t.group_budget_inr, t.status, t.created_at, "
                     "(SELECT COUNT(*) FROM trip_member tm WHERE tm.trip_id = t.trip_id) AS member_count "
                     "FROM trip t JOIN app_user u ON u.user_id = t.organizer_id "
                     "JOIN trip_member mine ON mine.trip_id = t.trip_id AND mine.user_id = %s "
@@ -65,7 +61,7 @@ def get_trip_detail(trip_id: int) -> dict[str, Any] | None:
             cur.execute(
                 "SELECT t.trip_id, t.organizer_id, u.full_name AS organizer_name, t.title, "
                 "lower(t.travel_window) AS start_date, upper(t.travel_window) - 1 AS end_date, "
-                "t.quorum_pct, t.status, t.created_at "
+                "t.quorum_pct, t.group_budget_inr, t.status, t.created_at "
                 "FROM trip t JOIN app_user u ON u.user_id = t.organizer_id "
                 "WHERE t.trip_id = %s",
                 (trip_id,),
@@ -102,33 +98,179 @@ def get_trip(trip_id: int) -> dict[str, Any] | None:
     return trip_dict
 
 
+def ensure_open(cur: Any, trip_id: int) -> None:
+    """Refuse changes to a cancelled trip."""
+    cur.execute("SELECT status FROM trip WHERE trip_id = %s", (trip_id,))
+    row = cur.fetchone()
+    if not row:
+        raise NotFoundError("Trip not found.")
+    if row["status"] == "CANCELLED":
+        raise ConflictError("This trip was cancelled, so it can no longer be changed.")
+
+
+def prepare_membership_change(cur: Any, trip_id: int) -> None:
+    """Costs and quorum depend on who is in the group, so a change reopens an approved plan."""
+    ensure_open(cur, trip_id)
+    cur.execute("SELECT 1 FROM itinerary WHERE trip_id = %s AND status = 'CONFIRMED'", (trip_id,))
+    if cur.fetchone():
+        raise ConflictError("This trip is already booked. Cancel the booking before changing who is in the group.")
+    cur.execute(
+        "SELECT 1 FROM payment WHERE trip_id = %s AND status = 'CAPTURED' "
+        "AND purpose IN ('ITINERARY_BOOKING', 'PER_MEMBER_SHARE')",
+        (trip_id,),
+    )
+    if cur.fetchone():
+        raise ConflictError("Members have already paid their share. Refund those payments before changing the group.")
+    cur.execute(
+        "UPDATE proposal SET status = 'OPEN', voting_window = tstzrange(NOW(), NOW() + INTERVAL '72 hours') "
+        "WHERE status = 'PASSED' AND itinerary_id IN "
+        "(SELECT itinerary_id FROM itinerary WHERE trip_id = %s AND status = 'APPROVED')",
+        (trip_id,),
+    )
+    cur.execute("UPDATE itinerary SET status = 'PROPOSED' WHERE trip_id = %s AND status = 'APPROVED'", (trip_id,))
+    cur.execute("UPDATE trip SET status = 'PROPOSED' WHERE trip_id = %s AND status = 'APPROVED'", (trip_id,))
+
+
+def join_existing_plans(cur: Any, trip_id: int, user_id: int) -> None:
+    """A new member takes part in every activity already planned."""
+    cur.execute(
+        "INSERT INTO leg_participant (leg_id, user_id) "
+        "SELECT l.leg_id, %s FROM itinerary_leg l JOIN itinerary i USING (itinerary_id) "
+        "WHERE i.trip_id = %s ON CONFLICT DO NOTHING",
+        (user_id, trip_id),
+    )
+
+
 def add_member(trip_id: int, user_id: int, role: str, budget_ceiling: float, joining_city: str) -> dict[str, Any]:
     with get_pg_conn() as conn:
         with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM app_user WHERE user_id = %s", (user_id,))
+            if not cur.fetchone():
+                raise NotFoundError("That person does not have a Yatra account.")
+            cur.execute("SELECT 1 FROM trip_member WHERE trip_id = %s AND user_id = %s", (trip_id, user_id))
+            if cur.fetchone():
+                raise ConflictError("That person is already in this trip.")
+            prepare_membership_change(cur, trip_id)
             cur.execute(
                 "INSERT INTO trip_member (trip_id, user_id, role, budget_ceiling, joining_city) "
                 "VALUES (%s, %s, %s, %s, %s) RETURNING *",
                 (trip_id, user_id, role, budget_ceiling, joining_city),
             )
             row = cur.fetchone()
+            join_existing_plans(cur, trip_id, user_id)
             conn.commit()
             return row
+
+
+def join_from_chat(cur: Any, trip_id: int, user_id: int) -> None:
+    """Joining a trip's group chat also joins the trip, in the same transaction."""
+    cur.execute("SELECT 1 FROM trip_member WHERE trip_id = %s AND user_id = %s", (trip_id, user_id))
+    if cur.fetchone():
+        return
+    prepare_membership_change(cur, trip_id)
+    cur.execute(
+        "INSERT INTO trip_member (trip_id, user_id, role, budget_ceiling, joining_city) "
+        "SELECT %s, user_id, 'MEMBER', 25000.00, home_city FROM app_user WHERE user_id = %s",
+        (trip_id, user_id),
+    )
+    join_existing_plans(cur, trip_id, user_id)
+
+
+def leave_trip(cur: Any, trip_id: int, user_id: int) -> bool:
+    cur.execute("SELECT 1 FROM trip_member WHERE trip_id = %s AND user_id = %s", (trip_id, user_id))
+    if not cur.fetchone():
+        return False
+    prepare_membership_change(cur, trip_id)
+    cur.execute(
+        "SELECT 1 FROM ledger_entry WHERE trip_id = %(t)s AND user_id = %(u)s "
+        "UNION ALL SELECT 1 FROM payment WHERE trip_id = %(t)s AND user_id = %(u)s LIMIT 1",
+        {"t": trip_id, "u": user_id},
+    )
+    if cur.fetchone():
+        raise ConflictError("This member has expenses or payments on the trip, so they cannot be removed.")
+    cur.execute("DELETE FROM trip_member WHERE trip_id = %s AND user_id = %s", (trip_id, user_id))
+    return True
 
 
 def remove_member(trip_id: int, user_id: int) -> bool:
     with get_pg_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                "DELETE FROM trip_member WHERE trip_id = %s AND user_id = %s",
-                (trip_id, user_id),
-            )
-            cur.execute(
-                "DELETE FROM member_constraint WHERE trip_id = %s AND user_id = %s",
-                (trip_id, user_id),
-            )
+            if not leave_trip(cur, trip_id, user_id):
+                raise NotFoundError("That person is not in this trip.")
             conn.commit()
             return True
 
+
+def update_trip(trip_id: int, fields: dict[str, Any]) -> None:
+    with get_pg_conn() as conn:
+        with conn.cursor() as cur:
+            ensure_open(cur, trip_id)
+            if {"start_date", "end_date", "quorum_pct"} & fields.keys():
+                cur.execute(
+                    "SELECT 1 FROM itinerary WHERE trip_id = %s AND status IN ('PROPOSED', 'APPROVED', 'CONFIRMED')",
+                    (trip_id,),
+                )
+                if cur.fetchone():
+                    raise ConflictError(
+                        "A plan is already with the group for voting, so dates and the approval rule are locked."
+                    )
+            if "start_date" in fields:
+                cur.execute(
+                    "UPDATE trip SET travel_window = daterange(%s, %s, '[]') WHERE trip_id = %s",
+                    (fields["start_date"], fields["end_date"], trip_id),
+                )
+            for column in ("title", "quorum_pct", "group_budget_inr"):
+                if column in fields:
+                    cur.execute(f"UPDATE trip SET {column} = %s WHERE trip_id = %s", (fields[column], trip_id))
+            conn.commit()
+
+
+def update_member(trip_id: int, user_id: int, fields: dict[str, Any]) -> dict[str, Any]:
+    with get_pg_conn() as conn:
+        with conn.cursor() as cur:
+            ensure_open(cur, trip_id)
+            cur.execute(
+                "UPDATE trip_member SET budget_ceiling = COALESCE(%s, budget_ceiling), "
+                "joining_city = COALESCE(%s, joining_city) WHERE trip_id = %s AND user_id = %s RETURNING *",
+                (fields.get("budget_ceiling"), fields.get("joining_city"), trip_id, user_id),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            return row
+
+
+def cancel_trip(trip_id: int) -> None:
+    with get_pg_conn() as conn:
+        with conn.cursor() as cur:
+            ensure_open(cur, trip_id)
+            cur.execute(
+                "SELECT 1 FROM payment WHERE trip_id = %s AND status = 'CAPTURED' "
+                "AND purpose IN ('ITINERARY_BOOKING', 'PER_MEMBER_SHARE')",
+                (trip_id,),
+            )
+            if cur.fetchone():
+                raise ConflictError("Refund the trip's payments before cancelling it.")
+            cur.execute(
+                "UPDATE slot_hold SET state = 'RELEASED' WHERE state IN ('HELD', 'CONFIRMED') AND hold_id IN ("
+                "  SELECT h.hold_id FROM slot_hold h JOIN itinerary_leg l USING (leg_id) JOIN itinerary i USING (itinerary_id) WHERE i.trip_id = %(t)s "
+                "  UNION SELECT hold_id FROM chat_plan_action WHERE trip_id = %(t)s AND hold_id IS NOT NULL)",
+                {"t": trip_id},
+            )
+            cur.execute("UPDATE proposal SET status = 'EXPIRED' WHERE trip_id = %s AND status = 'OPEN'", (trip_id,))
+            cur.execute("UPDATE trip SET status = 'CANCELLED' WHERE trip_id = %s", (trip_id,))
+            conn.commit()
+
+
+def delete_constraint(trip_id: int, constraint_id: int, user_id: int | None) -> bool:
+    """Delete a preference; pass user_id to allow only that member's own."""
+    with get_pg_conn() as conn:
+        cur = conn.execute(
+            "DELETE FROM member_constraint WHERE trip_id = %s AND constraint_id = %s "
+            "AND (%s::bigint IS NULL OR user_id = %s)",
+            (trip_id, constraint_id, user_id, user_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
 
 
 def add_constraint(trip_id: int, user_id: int, kind: str, value: dict[str, Any], is_hard: bool) -> dict[str, Any]:
@@ -185,8 +327,8 @@ def ensure_trip_for_conversation(conversation: dict[str, Any], actor_user_id: in
                 t_role = "ORGANIZER" if (cm.get("role") in ("OWNER", "ADMIN") or uid == organizer_id) else "MEMBER"
                 cur.execute(
                     "INSERT INTO trip_member (trip_id, user_id, role, budget_ceiling, joining_city) "
-                    "VALUES (%s, %s, %s, 25000.00, 'Bengaluru') ON CONFLICT DO NOTHING",
-                    (trip_id, uid, t_role),
+                    "SELECT %s, user_id, %s, 25000.00, home_city FROM app_user WHERE user_id = %s ON CONFLICT DO NOTHING",
+                    (trip_id, t_role, uid),
                 )
             cur.execute(
                 "UPDATE chat_conversation SET trip_id = %s, updated_at = NOW() WHERE conversation_id = %s",
@@ -196,162 +338,65 @@ def ensure_trip_for_conversation(conversation: dict[str, Any], actor_user_id: in
             return trip_id
 
 
-def update_trip_preferences(
-    trip_id: int,
-    *,
-    start_date: date | None = None,
-    end_date: date | None = None,
-    budget_ceiling: float | None = None,
-) -> None:
-    with get_pg_conn() as conn:
-        with conn.cursor() as cur:
-            if start_date is not None:
-                eff_end = end_date if (end_date and end_date >= start_date) else (start_date + timedelta(days=3))
-                cur.execute(
-                    "UPDATE trip SET travel_window = daterange(%s, %s, '[]') WHERE trip_id = %s",
-                    (start_date, eff_end, trip_id),
-                )
-            if budget_ceiling is not None and float(budget_ceiling) > 0:
-                cur.execute(
-                    "UPDATE trip_member SET budget_ceiling = %s WHERE trip_id = %s",
-                    (round(float(budget_ceiling), 2), trip_id),
-                )
-            conn.commit()
-
-
 def get_grouped_overview(actor_user_id: int) -> list[dict[str, Any]]:
-    """Return every trip the user belongs to, paired with its own itineraries, proposals, payments, sagas, holds, and expenses."""
-    trips = list_trips(actor_user_id)
-    if not trips:
+    """Every trip the user belongs to, with its own plans, votes, bookings, holds, payments and expense totals."""
+    groups: dict[int, dict[str, Any]] = {
+        int(t["trip_id"]): {
+            **t, "itineraries": [], "proposals": [], "sagas": [], "holds": [], "payments": [],
+            "total_captured_inr": 0.0, "total_refunded_inr": 0.0,
+            "expense_total_inr": 0.0, "expense_count": 0, "can_view_payments": True,
+        }
+        for t in list_trips(actor_user_id)
+    }
+    if not groups:
         return []
 
-    trip_map: dict[int, dict[str, Any]] = {}
-    for t in trips:
-        tid = int(t["trip_id"])
-        trip_map[tid] = {
-            **t,
-            "itineraries": [],
-            "proposals": [],
-            "sagas": [],
-            "holds": [],
-            "payments": [],
-            "total_captured_inr": 0.0,
-            "total_refunded_inr": 0.0,
-            "expense_total_inr": 0.0,
-            "expense_count": 0,
-            "can_view_payments": False,
-        }
+    # Only the user's own trips are ever read.
+    queries = {
+        "itineraries": """
+            SELECT i.itinerary_id, i.trip_id, i.version, i.status, i.summary, i.created_at,
+                   COUNT(il.leg_id) AS leg_count, COALESCE(SUM(il.est_cost_inr), 0)::float8 AS total_cost_inr
+              FROM itinerary i LEFT JOIN itinerary_leg il USING (itinerary_id)
+             WHERE i.trip_id = ANY(%s) GROUP BY i.itinerary_id ORDER BY i.trip_id DESC, i.version DESC""",
+        "proposals": """
+            SELECT p.proposal_id, p.trip_id, p.itinerary_id, p.status, (p.status <> 'OPEN') AS closed,
+                   i.version AS itinerary_version, i.summary AS itinerary_summary, i.status AS itinerary_status,
+                   COUNT(*) FILTER (WHERE v.choice = 'APPROVE') AS approve_count,
+                   COUNT(*) FILTER (WHERE v.choice = 'REJECT') AS reject_count
+              FROM proposal p JOIN itinerary i USING (itinerary_id) LEFT JOIN vote v USING (proposal_id)
+             WHERE p.trip_id = ANY(%s) GROUP BY p.proposal_id, i.itinerary_id ORDER BY p.proposal_id DESC""",
+        "sagas": """
+            SELECT bs.saga_id, bs.itinerary_id, bs.state, bs.started_at, bs.finished_at,
+                   i.trip_id, i.version AS itinerary_version
+              FROM booking_saga bs JOIN itinerary i USING (itinerary_id)
+             WHERE i.trip_id = ANY(%s) ORDER BY bs.saga_id DESC""",
+        "holds": """
+            SELECT sh.hold_id, sh.slot_id, sh.leg_id, sh.seats, sh.state, sh.held_until, sh.created_at,
+                   cs.circuit, p.name AS poi_name, p.city AS poi_city, i.trip_id
+              FROM slot_hold sh JOIN capacity_slot cs USING (slot_id) JOIN poi p USING (poi_id)
+              JOIN itinerary_leg il ON il.leg_id = sh.leg_id JOIN itinerary i ON i.itinerary_id = il.itinerary_id
+             WHERE i.trip_id = ANY(%s) ORDER BY sh.hold_id DESC""",
+        "payments": """
+            SELECT p.payment_id, p.trip_id, p.user_id, u.full_name AS payer_name, p.itinerary_id, p.purpose,
+                   p.payment_method, p.razorpay_order_id, p.razorpay_payment_id,
+                   p.amount_inr::float8 AS amount_inr, p.status, p.created_at
+              FROM payment p JOIN app_user u USING (user_id)
+             WHERE p.trip_id = ANY(%s) ORDER BY p.created_at DESC, p.payment_id DESC""",
+    }
+    trip_ids = list(groups)
+    with get_pg_conn() as conn:
+        for key, sql in queries.items():
+            for row in conn.execute(sql, (trip_ids,)).fetchall():
+                groups[int(row["trip_id"])][key].append(row)
+        for row in conn.execute(
+            "SELECT trip_id, COUNT(*) AS n, COALESCE(SUM(amount * fx_to_inr), 0)::float8 AS total "
+            # Money passed between members to settle up is not spending.
+            "FROM expense WHERE trip_id = ANY(%s) AND description !~ '^(Settlement payment \\(|Paid back )' GROUP BY trip_id",
+            (trip_ids,),
+        ).fetchall():
+            groups[int(row["trip_id"])].update(expense_count=int(row["n"]), expense_total_inr=round(row["total"], 2))
 
-    try:
-        with get_pg_conn() as conn:
-            with conn.cursor() as cur:
-                # 1. Itineraries + cost/leg count per trip
-                cur.execute(
-                    "SELECT i.itinerary_id, i.trip_id, i.version, i.status, i.summary, i.created_at, "
-                    "COUNT(il.leg_id) AS leg_count, "
-                    "COALESCE(SUM(il.est_cost_inr), 0)::float8 AS total_cost_inr "
-                    "FROM itinerary i "
-                    "LEFT JOIN itinerary_leg il ON il.itinerary_id = i.itinerary_id "
-                    "GROUP BY i.itinerary_id "
-                    "ORDER BY i.trip_id DESC, i.version DESC"
-                )
-                for row in cur.fetchall():
-                    bucket = trip_map.get(int(row["trip_id"]))
-                    if bucket:
-                        bucket["itineraries"].append(row)
-
-                # 2. Proposals + vote tallies per trip
-                cur.execute(
-                    "SELECT p.proposal_id, p.trip_id, p.itinerary_id, (p.status <> 'OPEN') AS closed, "
-                    "p.status, i.version AS itinerary_version, "
-                    "i.summary AS itinerary_summary, i.status AS itinerary_status, "
-                    "COUNT(*) FILTER (WHERE v.choice = 'APPROVE') AS approve_count, "
-                    "COUNT(*) FILTER (WHERE v.choice = 'REJECT') AS reject_count "
-                    "FROM proposal p "
-                    "JOIN itinerary i ON i.itinerary_id = p.itinerary_id "
-                    "LEFT JOIN vote v ON v.proposal_id = p.proposal_id "
-                    "GROUP BY p.proposal_id, i.itinerary_id "
-                    "ORDER BY p.proposal_id DESC"
-                )
-                for row in cur.fetchall():
-                    bucket = trip_map.get(int(row["trip_id"]))
-                    if bucket:
-                        bucket["proposals"].append(row)
-
-                # 3. Booking sagas per trip
-                cur.execute(
-                    "SELECT bs.saga_id, bs.itinerary_id, bs.state, bs.started_at, bs.finished_at, "
-                    "i.trip_id, i.version AS itinerary_version "
-                    "FROM booking_saga bs "
-                    "JOIN itinerary i ON i.itinerary_id = bs.itinerary_id "
-                    "ORDER BY bs.saga_id DESC"
-                )
-                for row in cur.fetchall():
-                    bucket = trip_map.get(int(row["trip_id"]))
-                    if bucket:
-                        bucket["sagas"].append(row)
-
-                # 4. Ticket holds linked to each trip via itinerary_leg
-                cur.execute(
-                    "SELECT sh.hold_id, sh.slot_id, sh.leg_id, sh.seats, sh.state, sh.created_at, "
-                    "cs.circuit, p.name AS poi_name, p.city AS poi_city, i.trip_id "
-                    "FROM slot_hold sh "
-                    "JOIN capacity_slot cs ON cs.slot_id = sh.slot_id "
-                    "JOIN poi p ON p.poi_id = cs.poi_id "
-                    "JOIN itinerary_leg il ON il.leg_id = sh.leg_id "
-                    "JOIN itinerary i ON i.itinerary_id = il.itinerary_id "
-                    "ORDER BY sh.hold_id DESC"
-                )
-                for row in cur.fetchall():
-                    bucket = trip_map.get(int(row["trip_id"]))
-                    if bucket:
-                        bucket["holds"].append(row)
-
-                # 5. Expense totals per trip
-                cur.execute(
-                    "SELECT trip_id, COUNT(*) AS expense_count, "
-                    "COALESCE(SUM(amount * fx_to_inr), 0)::float8 AS expense_total_inr "
-                    "FROM expense GROUP BY trip_id"
-                )
-                for row in cur.fetchall():
-                    bucket = trip_map.get(int(row["trip_id"]))
-                    if bucket:
-                        bucket["expense_count"] = int(row["expense_count"])
-                        bucket["expense_total_inr"] = round(float(row["expense_total_inr"]), 2)
-
-                # 6. Payments per trip (scoped to trips the signed-in user belongs to)
-                if actor_user_id is not None:
-                    cur.execute(
-                        "SELECT trip_id FROM trip_member WHERE user_id = %s",
-                        (int(actor_user_id),),
-                    )
-                    member_trip_ids = {int(r["trip_id"]) for r in cur.fetchall()}
-                    for tid in member_trip_ids:
-                        if tid in trip_map:
-                            trip_map[tid]["can_view_payments"] = True
-                    if member_trip_ids:
-                        cur.execute(
-                            "SELECT p.payment_id, p.trip_id, p.user_id, u.full_name AS payer_name, "
-                            "p.itinerary_id, p.purpose, p.payment_method, p.razorpay_order_id, "
-                            "p.razorpay_payment_id, p.amount_inr::float8 AS amount_inr, p.status, p.created_at "
-                            "FROM payment p JOIN app_user u ON u.user_id = p.user_id "
-                            "WHERE p.trip_id = ANY(%s) ORDER BY p.created_at DESC, p.payment_id DESC",
-                            (list(member_trip_ids),),
-                        )
-                        for row in cur.fetchall():
-                            bucket = trip_map.get(int(row["trip_id"]))
-                            if not bucket:
-                                continue
-                            bucket["payments"].append(row)
-                            if row["status"] == "CAPTURED":
-                                bucket["total_captured_inr"] = round(
-                                    bucket["total_captured_inr"] + float(row["amount_inr"]), 2
-                                )
-                            elif row["status"] == "REFUNDED":
-                                bucket["total_refunded_inr"] = round(
-                                    bucket["total_refunded_inr"] + float(row["amount_inr"]), 2
-                                )
-    except (RuntimeError, psycopg.OperationalError) as exc:
-        logger.warning("Grouped overview DB query skipped: %s", exc)
-
-    return list(trip_map.values())
+    for group in groups.values():
+        for status, field in (("CAPTURED", "total_captured_inr"), ("REFUNDED", "total_refunded_inr")):
+            group[field] = round(sum(p["amount_inr"] for p in group["payments"] if p["status"] == status), 2)
+    return list(groups.values())

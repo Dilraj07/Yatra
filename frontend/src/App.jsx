@@ -1,20 +1,7 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
-import {
-  LogOut,
-  RefreshCw,
-  User,
-  Compass,
-  ChevronDown,
-  MessageSquare,
-  MapPin,
-  Ticket,
-  Wallet,
-  Vote,
-  Plane,
-  CreditCard,
-} from 'lucide-react';
+import { LogOut, RefreshCw, User, Compass, ChevronDown, MessageSquare, MapPin, Ticket, Wallet, Vote, Plane, CreditCard, ScrollText } from 'lucide-react';
 import { useAuth, useUser, useClerk, UserButton } from '@clerk/react';
-import { apiRequest, clearAuthSession, getAuthSource, getStoredUser, clerkSync } from './api/client';
+import { apiRequest, clearAuthSession, getAuthSource, getStoredUser, clerkSync, SHOW_QUICK_LOGIN } from './api/client';
 import AuthModal from './components/AuthModal';
 import ConstraintBanner from './components/ConstraintBanner';
 import TripChatHub from './components/TripChatHub';
@@ -25,19 +12,48 @@ import ExpensesSection from './components/ExpensesSection';
 import OperatorSection from './components/OperatorSection';
 import LiveRadarSection from './components/LiveRadarSection';
 import SagaSection from './components/SagaSection';
+import SlotManager from './components/SlotManager';
+import AuditSection from './components/AuditSection';
 import NotificationPopover from './components/chat/NotificationPopover';
 import { chatApi, getChatAuthToken } from './api/chatApi';
 
 const WORKSPACE_TABS = [
-  { id: 'chat', label: 'Workspace', icon: MessageSquare },
+  { id: 'chat', label: 'Chat', icon: MessageSquare },
+  { id: 'trips', label: 'Trips', icon: Compass },
   { id: 'itinerary', label: 'Itinerary', icon: MapPin },
   { id: 'radar', label: 'Flights & Stays', icon: Plane },
-  { id: 'tickets', label: 'Tickets', icon: Ticket },
+  { id: 'tickets', label: 'Entry tickets', icon: Ticket },
   { id: 'voting', label: 'Approvals', icon: Vote },
   { id: 'payments', label: 'Bookings & Pay', icon: CreditCard },
   { id: 'expenses', label: 'Expenses', icon: Wallet },
-  { id: 'trips', label: 'Trips', icon: Compass },
+  { id: 'activity', label: 'Activity log', icon: ScrollText },
 ];
+
+const HOW_IT_WORKS = [
+  ['Plan', 'Tell the assistant where and when. It checks travel times, ticket slots and everyone’s budget.'],
+  ['Agree', 'Each person votes. Nothing can be booked until enough of the group approves.'],
+  ['Pay and split', 'Pay your share or cover everyone. Yatra keeps track of who owes whom.'],
+];
+
+function Welcome({ onSignIn }) {
+  return (
+    <section className="color-block bg-block-lilac mt-4 space-y-8">
+      <div className="max-w-2xl space-y-4">
+        <h1 className="display-lg">Plan a group trip that everyone has agreed to.</h1>
+        <p className="editorial-subhead">Chat, plan, vote, pay and settle up in one place.</p>
+        <button type="button" onClick={onSignIn} className="btn-primary">{SHOW_QUICK_LOGIN ? 'Sign in or try a demo account' : 'Sign in'}</button>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        {HOW_IT_WORKS.map(([title, text]) => (
+          <div key={title} className="editorial-card space-y-1.5">
+            <h2 className="font-bold">{title}</h2>
+            <p className="text-sm text-ink/70">{text}</p>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
 
 function YatraLogo({ size = 'md' }) {
   const iconClass = size === 'sm' ? 'w-5 h-5' : 'w-7 h-7';
@@ -90,6 +106,8 @@ function AppCore({ hasClerk = true, clerkState }) {
 
   const [allUsers, setAllUsers] = useState([]);
   const userId = user?.user_id;
+  const isOperator = Boolean(user?.is_operator);
+  const [refreshing, setRefreshing] = useState(false);
   const [tripDirectory, setTripDirectory] = useState(null);
   const [activeTripId, setActiveTripId] = useState(() => {
     try {
@@ -134,6 +152,9 @@ function AppCore({ hasClerk = true, clerkState }) {
   const notify = useCallback((type, message, pgDetail = null) => {
     setFeedback({ type, message, pgDetail });
   }, []);
+
+  const closeFeedback = useCallback(() => setFeedback(null), []);
+  useEffect(() => { window.scrollTo(0, 0); }, [activeTab]);
 
   const clerkSyncInFlightRef = useRef(null);
   const lastAttemptedClerkIdRef = useRef(null);
@@ -181,9 +202,9 @@ function AppCore({ hasClerk = true, clerkState }) {
       if (window.location.hash.startsWith('#/')) {
         window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
       }
-      notify('success', `Signed in as ${synced.full_name} via Clerk`);
+      notify('success', `Signed in as ${synced.full_name}`);
     } catch (err) {
-      const msg = err?.message || 'Could not verify Clerk session with Yatra.';
+      const msg = err?.message || 'Could not finish signing in. Please try again.';
       setClerkSyncStatus('error');
       setClerkSyncError(msg);
       notify('error', msg);
@@ -253,7 +274,7 @@ function AppCore({ hasClerk = true, clerkState }) {
 
 
   const refreshAll = useCallback(async (targetTripId) => {
-    if (!userId || tripSelection.current.userId !== userId) return;
+    if (!userId || isOperator || tripSelection.current.userId !== userId) return;
     const requestedTripId = targetTripId ?? tripSelection.current.activeTripId;
     const request = ++tripRequest.current;
     setTripLoadError('');
@@ -307,7 +328,7 @@ function AppCore({ hasClerk = true, clerkState }) {
     } catch (err) {
       if (request === tripRequest.current) setTripLoadError(err.message);
     }
-  }, [userId]);
+  }, [userId, isOperator]);
 
   useEffect(() => {
     if (activeTripId) {
@@ -358,52 +379,48 @@ function AppCore({ hasClerk = true, clerkState }) {
             : 'bg-white border-b border-hairline'
         }`}
       >
-        <div className="max-w-[1280px] mx-auto h-full px-6 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-6">
+        <div className="max-w-[1280px] mx-auto h-full px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4">
+          <div className="flex items-center gap-3 sm:gap-6 min-w-0 flex-1">
             {/* Simple Travel Logo */}
-            <div className="flex items-center gap-2.5 cursor-pointer group" onClick={() => setActiveTab('chat')}>
+            <button type="button" aria-label="Yatra home" className="flex items-center gap-2.5 group shrink-0" onClick={() => setActiveTab('chat')}>
               <div className="group-hover:scale-105 transition-transform">
                 <YatraLogo />
               </div>
               <div className="flex items-baseline gap-2">
-                <span className="text-xl font-bold tracking-tight text-black">Yatra</span>
-                <span className="hidden sm:inline-block text-[11px] font-mono uppercase tracking-wider text-black/45">
-                  Group Travel
-                </span>
+                <span className="hidden sm:inline text-xl font-bold tracking-tight text-black">Yatra</span>
               </div>
-            </div>
-
-            {/* Trip Selector Dropdown */}
-            <select
-              aria-label="Active Trip"
-              className="text-xs bg-surface-soft hover:bg-hairline border border-hairline rounded-pill px-3.5 py-1.5 font-semibold text-black focus:outline-none focus:ring-1 focus:ring-black max-w-[200px] sm:max-w-[320px] truncate transition-colors"
-              value={selectedTrip?.trip_id || ''}
-              onChange={(e) => setActiveTripId(Number(e.target.value))}
-              disabled={!trips.length}
-            >
-              {trips.length === 0 ? (
-                <option value="">{userId ? 'No trips yet' : 'My trips'}</option>
-              ) : (
-                trips.map((t) => (
-                  <option key={t.trip_id} value={t.trip_id}>
-                    {t.title}
-                  </option>
-                ))
-              )}
-            </select>
-          </div>
-
-          <div className="flex items-center gap-3">
-            {/* Refresh Button */}
-            <button
-              onClick={() => refreshAll(activeTripId)}
-              title="Refresh Data"
-              className="w-9 h-9 rounded-full bg-surface-soft hover:bg-hairline text-black/70 flex items-center justify-center transition-colors shadow-2xs"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
             </button>
 
-            <NotificationPopover
+            {userId && !isOperator && trips.length > 0 && (
+              <select
+                aria-label="Trip"
+                className="text-xs bg-surface-soft hover:bg-hairline border border-hairline rounded-pill px-3.5 py-2 font-semibold text-black focus:outline-none focus:ring-1 focus:ring-black min-w-0 w-full max-w-[320px] truncate transition-colors"
+                value={selectedTrip?.trip_id || ''}
+                onChange={(e) => setActiveTripId(Number(e.target.value))}
+              >
+                {trips.map((t) => <option key={t.trip_id} value={t.trip_id}>{t.title}</option>)}
+              </select>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            {userId && !isOperator && (
+              <button
+                type="button"
+                onClick={async () => {
+                  setRefreshing(true);
+                  await refreshAll(activeTripId);
+                  setRefreshing(false);
+                }}
+                aria-label="Refresh"
+                title="Refresh"
+                className="hidden sm:flex w-9 h-9 rounded-full bg-surface-soft hover:bg-hairline text-black/70 items-center justify-center transition-colors"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+              </button>
+            )}
+
+            {userId && !isOperator && <NotificationPopover
               notifications={notifications}
               unreadCount={unreadNotifications}
               onRefresh={async () => {
@@ -425,7 +442,7 @@ function AppCore({ hasClerk = true, clerkState }) {
                   ts: Date.now(),
                 });
               }}
-            />
+            />}
 
             {/* User Profile / Auth Button */}
             {user ? (
@@ -433,6 +450,8 @@ function AppCore({ hasClerk = true, clerkState }) {
                 <div className="relative">
                   <button
                     onClick={() => setProfileOpen(!profileOpen)}
+                    aria-label={`Account: ${user.full_name}`}
+                    aria-expanded={profileOpen}
                     className="flex items-center gap-2 text-xs font-semibold px-3 py-1.5 rounded-pill bg-surface-soft hover:bg-hairline text-black border border-hairline transition-colors cursor-pointer"
                   >
                     {user.avatar_url ? (
@@ -446,7 +465,7 @@ function AppCore({ hasClerk = true, clerkState }) {
                         {user.full_name?.charAt(0) || 'U'}
                       </div>
                     )}
-                    <span className="max-w-[120px] truncate">{user.full_name}</span>
+                    <span className="hidden sm:inline max-w-[120px] truncate">{user.full_name}</span>
                     <ChevronDown className="w-3 h-3 text-black/40" />
                   </button>
                   {profileOpen && (
@@ -495,9 +514,8 @@ function AppCore({ hasClerk = true, clerkState }) {
         </div>
       </header>
 
-      {/* Modern Segmented Navigation Tabs */}
-      <div className={`${activeTab === 'chat' ? 'max-w-[1440px]' : 'max-w-[1280px]'} mx-auto w-full px-4 sm:px-6 pt-3 pb-1`}>
-        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar border-b border-hairline pb-2.5">
+      {userId && !isOperator && <nav aria-label="Sections" className={`${activeTab === 'chat' ? 'max-w-[1440px]' : 'max-w-[1280px]'} mx-auto w-full px-4 sm:px-6 pt-3 pb-1`}>
+        <div className="flex items-center gap-0.5 overflow-x-auto no-scrollbar border-b border-hairline pb-2.5">
           {WORKSPACE_TABS.map((t) => {
             const Icon = t.icon;
             const isActive = activeTab === t.id;
@@ -505,46 +523,36 @@ function AppCore({ hasClerk = true, clerkState }) {
               <button
                 key={t.id}
                 onClick={() => setActiveTab(t.id)}
-                className={`whitespace-nowrap px-4 py-2 text-xs font-semibold rounded-pill flex items-center gap-1.5 transition-all duration-200 ease-out active:scale-95 ${
+                aria-current={isActive ? 'page' : undefined}
+                className={`whitespace-nowrap shrink-0 px-3 py-2 text-xs font-semibold rounded-pill flex items-center gap-1.5 transition-all duration-200 ease-out active:scale-95 ${
                   isActive
-                    ? 'bg-white text-black border border-hairline font-semibold shadow-xs scale-[1.02]'
-                    : 'text-black/60 hover:text-black hover:bg-surface-soft border border-transparent'
+                    ? 'bg-black text-white border border-black'
+                    : 'text-black/65 hover:text-black hover:bg-surface-soft border border-transparent'
                 }`}
               >
-                <Icon className={`w-3.5 h-3.5 transition-transform duration-200 ${isActive ? 'scale-110 text-black' : 'text-black/40'}`} />
+                <Icon className={`w-3.5 h-3.5 transition-transform duration-200 ${isActive ? 'text-white' : 'text-black/45'}`} />
                 <span>{t.label}</span>
               </button>
             );
           })}
         </div>
-      </div>
+      </nav>}
 
       {/* Main Content Area */}
       <main className={`${activeTab === 'chat' ? 'max-w-[1440px] pb-4' : 'max-w-[1280px] pb-16'} mx-auto w-full px-4 sm:px-6 flex-1 space-y-4`}>
-        <div key={activeTab === 'chat' ? activeTab : `${activeTab}:${userId || ''}:${activeTripId || ''}`} className="animate-tab-shift space-y-6">
-          {activeTab !== 'chat' && selectedTrip && (
-            <div className="rounded-xl border border-hairline bg-white px-4 py-3 text-sm">
-              <span className="text-black/60">Current trip</span>{' '}
-              <strong>{selectedTrip.title}</strong>
-              {selectedTrip.start_date && <span className="ml-3 text-xs text-black/60">{selectedTrip.start_date} – {selectedTrip.end_date}</span>}
-            </div>
+        <div key={['chat', 'trips'].includes(activeTab) ? `${activeTab}:${userId || ''}` : `${activeTab}:${userId || ''}:${activeTripId || ''}`} className="animate-tab-shift space-y-6">
+          {!userId && <Welcome onSignIn={() => setAuthOpen(true)} />}
+          {isOperator && <SlotManager notify={notify} />}
+          {userId && activeTab !== 'chat' && tripLoadError && !isOperator && (
+            <div role="alert" className="editorial-card text-sm">Could not load the trip. {tripLoadError} <button type="button" className="underline" onClick={() => refreshAll(activeTripId)}>Try again</button></div>
           )}
-          {activeTab !== 'chat' && !userId && (
-            <div className="editorial-card space-y-3">
-              <p>Sign in to see your trips.</p>
-              <button type="button" className="btn-primary" onClick={() => setAuthOpen(true)}>Sign in</button>
-            </div>
-          )}
-          {userId && activeTab !== 'chat' && tripLoadError && (
-            <div role="alert" className="editorial-card text-sm">Could not load trip data. {tripLoadError}</div>
-          )}
-          {userId && activeTab !== 'chat' && activeTab !== 'trips' && !selectedData && !tripLoadError && (
+          {userId && !isOperator && !['chat', 'trips'].includes(activeTab) && !selectedData && !tripLoadError && (
             <div className="editorial-card space-y-3">
               <p>{selectedTrip || !tripDirectory ? 'Loading your trip…' : 'You are not part of a trip yet.'}</p>
               {tripDirectory && !trips.length && <button type="button" className="btn-primary" onClick={() => setActiveTab('trips')}>Open Trips</button>}
             </div>
           )}
-          {activeTab === 'chat' && (
+          {userId && !isOperator && activeTab === 'chat' && (
             <TripChatHub
               key={user?.user_id || 'signed-out'}
               activeTripId={activeTripId}
@@ -599,7 +607,6 @@ function AppCore({ hasClerk = true, clerkState }) {
               groupedOverview={groupedOverview}
               slots={slots}
               holds={holds}
-              memberCount={tripDetail?.members?.length || 1}
               onOpenBookings={() => setActiveTab('payments')}
               onSelectTrip={setActiveTripId}
               onRefresh={refreshAll}
@@ -610,9 +617,12 @@ function AppCore({ hasClerk = true, clerkState }) {
             <ExpensesSection
               activeTripId={activeTripId}
               tripDetail={tripDetail}
+              itineraries={itineraries}
               trips={trips}
               groupedOverview={groupedOverview}
               finances={finances}
+              holds={holds}
+              currentUser={user}
               onSelectTrip={setActiveTripId}
               onRefresh={refreshAll}
               notify={notify}
@@ -627,7 +637,20 @@ function AppCore({ hasClerk = true, clerkState }) {
               proposals={proposals}
               itineraries={itineraries}
               currentUser={user}
+              onOpenBookings={() => setActiveTab('payments')}
               onSelectTrip={setActiveTripId}
+              onRefresh={refreshAll}
+              notify={notify}
+            />
+          )}
+          {selectedData && activeTab === 'activity' && (
+            <AuditSection
+              activeTripId={activeTripId}
+              tripDetail={tripDetail}
+              itineraries={itineraries}
+              proposals={proposals}
+              slots={slots}
+              currentUser={user}
               onRefresh={refreshAll}
               notify={notify}
             />
@@ -647,7 +670,7 @@ function AppCore({ hasClerk = true, clerkState }) {
               notify={notify}
             />
           )}
-          {userId && activeTab === 'trips' && (
+          {userId && !isOperator && activeTab === 'trips' && (
             <TripsSection
               trips={trips}
               activeTripId={activeTripId}
@@ -664,7 +687,7 @@ function AppCore({ hasClerk = true, clerkState }) {
       </main>
 
       <footer className="border-t border-hairline bg-canvas py-5 px-6 mt-auto">
-        <div className="max-w-[1280px] mx-auto flex items-center justify-between text-xs text-ink/50">
+        <div className="max-w-[1280px] mx-auto flex items-center justify-between text-xs text-ink/60">
           <div className="flex items-center gap-2">
             <YatraLogo size="sm" />
             <span className="font-bold text-ink">Yatra</span>
@@ -687,10 +710,11 @@ function AppCore({ hasClerk = true, clerkState }) {
           setTripLoadError('');
           setActiveTripId(null);
           setUser(u);
+          setActiveTab('chat');
           notify('success', `Signed in as ${u.full_name}`);
         }}
       />
-      <ConstraintBanner feedback={feedback} onClose={() => setFeedback(null)} />
+      <ConstraintBanner feedback={feedback} onClose={closeFeedback} />
     </div>
   );
 }

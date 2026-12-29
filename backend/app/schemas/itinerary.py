@@ -19,6 +19,8 @@ class LegCreate(BaseModel):
     est_cost_inr: float = Field(default=0, ge=0)
     participant_ids: list[int] = Field(default_factory=list)
     supplier_meta: dict[str, Any] = Field(default_factory=dict)
+    # A real flight or stay takes the place of the estimated one instead of sitting next to it.
+    replace_estimate: bool = False
 
 
 class LegUpdate(BaseModel):

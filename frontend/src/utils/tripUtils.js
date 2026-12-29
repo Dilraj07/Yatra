@@ -1,207 +1,72 @@
+import { dayKey } from './format';
+
+// Cities offered as shortcuts. The server looks up any other Indian city itself.
 export const CITY_CATALOG = [
-  { id: 'goa', name: 'Goa', iata: 'GOI', keywords: ['goa', 'panaji', 'candolim', 'palolem', 'anjuna'] },
-  { id: 'agra', name: 'Agra', iata: 'AGR', keywords: ['agra', 'taj', 'fatehpur'] },
-  { id: 'bengaluru', name: 'Bengaluru', iata: 'BLR', keywords: ['bengaluru', 'bangalore', 'blr'] },
-  { id: 'delhi', name: 'Delhi', iata: 'DEL', keywords: ['delhi', 'new delhi', 'ncr', 'qutub'] },
-  { id: 'jaipur', name: 'Jaipur', iata: 'JAI', keywords: ['jaipur', 'amber', 'pink city'] },
-  { id: 'mumbai', name: 'Mumbai', iata: 'BOM', keywords: ['mumbai', 'bombay', 'colaba'] },
-  { id: 'hampi', name: 'Hampi', iata: 'HBX', keywords: ['hampi', 'vijayanagara', 'virupaksha'] },
-  { id: 'udaipur', name: 'Udaipur', iata: 'UDR', keywords: ['udaipur', 'pichola'] },
-  { id: 'kochi', name: 'Kochi', iata: 'COK', keywords: ['kochi', 'cochin', 'fort kochi', 'kerala'] },
-  { id: 'manali', name: 'Manali', iata: 'KUU', keywords: ['manali', 'kullu', 'rohtang', 'solang'] },
-  { id: 'varanasi', name: 'Varanasi', iata: 'VNS', keywords: ['varanasi', 'kashi', 'banaras'] },
-  { id: 'hyderabad', name: 'Hyderabad', iata: 'HYD', keywords: ['hyderabad', 'charminar'] },
-  { id: 'chennai', name: 'Chennai', iata: 'MAA', keywords: ['chennai', 'madras'] },
+  { name: 'Agra', keywords: ['agra', 'taj mahal', 'fatehpur'] },
+  { name: 'Goa', keywords: ['goa', 'panaji', 'candolim', 'palolem', 'anjuna'] },
+  { name: 'Jaipur', keywords: ['jaipur', 'amber fort', 'pink city'] },
+  { name: 'Udaipur', keywords: ['udaipur', 'pichola'] },
+  { name: 'Hampi', keywords: ['hampi', 'virupaksha'] },
+  { name: 'Varanasi', keywords: ['varanasi', 'kashi', 'banaras'] },
+  { name: 'Manali', keywords: ['manali', 'rohtang', 'solang'] },
+  { name: 'Kochi', keywords: ['kochi', 'cochin'] },
+  { name: 'Delhi', keywords: ['delhi', 'qutub'] },
+  { name: 'Mumbai', keywords: ['mumbai', 'bombay', 'colaba'] },
+  { name: 'Bengaluru', keywords: ['bengaluru', 'bangalore'] },
+  { name: 'Hyderabad', keywords: ['hyderabad', 'charminar'] },
+  { name: 'Chennai', keywords: ['chennai', 'madras'] },
 ];
 
-export function matchCityEntry(text) {
+export function matchCity(text) {
   const hay = String(text || '').toLowerCase();
-  if (!hay) return null;
-  for (const city of CITY_CATALOG) {
-    if (city.keywords.some((kw) => hay.includes(kw))) {
-      return city;
-    }
-  }
-  return null;
+  const hit = CITY_CATALOG.find((city) => city.keywords.some((kw) => new RegExp(`\\b${kw}\\b`).test(hay)));
+  return hit ? hit.name : '';
 }
 
-export function getCityIata(cityKeyOrName) {
-  const entry = matchCityEntry(cityKeyOrName);
-  return entry ? entry.iata : 'GOI';
-}
-
-export const AIRLINE_ALIASES = [
-  { code: '6E', icao: 'IGO', name: 'IndiGo', keywords: ['indigo', '6e', 'igo'] },
-  { code: 'AI', icao: 'AIC', name: 'Air India', keywords: ['air india', 'aic', 'ai '] },
-  { code: 'IX', icao: 'AXB', name: 'Air India Express', keywords: ['air india express', 'axb', 'ix'] },
-  { code: 'SG', icao: 'SEJ', name: 'SpiceJet', keywords: ['spicejet', 'sej', 'sg'] },
-  { code: 'QP', icao: 'AKJ', name: 'Akasa Air', keywords: ['akasa', 'akj', 'qp'] },
-  { code: 'UK', icao: 'VTI', name: 'Vistara', keywords: ['vistara', 'vti', 'uk'] },
-];
-
-const INDIAN_CARRIER_CODES = new Set(AIRLINE_ALIASES.map((a) => a.code));
-
-export function pickPrimaryItinerary(itineraries = []) {
-  const list = Array.isArray(itineraries) ? itineraries : [];
-  if (!list.length) return null;
+/** The plan that counts right now: booked, else approved, else the newest. Same rule as the server. */
+export function pickActiveItinerary(itineraries = []) {
   return (
-    list.find((i) => i.status === 'APPROVED') ||
-    list.find((i) => Array.isArray(i.legs) && i.legs.length > 0) ||
-    list[0]
+    itineraries.find((i) => i.status === 'CONFIRMED') ||
+    itineraries.find((i) => i.status === 'APPROVED') ||
+    itineraries[0] ||
+    null
   );
 }
+
+/** The group's own budget, else the tightest personal limit for everyone. Same rule as the server; 0 when none is set. */
+export function groupBudget(tripDetail) {
+  const members = tripDetail?.members || [];
+  const limits = members.map((m) => Number(m.budget_ceiling || 0)).filter(Boolean);
+  return Number(tripDetail?.trip?.group_budget_inr || 0) || (limits.length ? Math.min(...limits) * members.length : 0);
+}
+
+/** Newest plan that can still be changed. */
+export const pickEditableItinerary = (itineraries = []) => itineraries.find((i) => i.status !== 'CONFIRMED') || null;
 
 export function inferTripContext(tripLike, itineraries = []) {
-  const tripObj = tripLike?.trip || tripLike || {};
-  const members = tripLike?.members || [];
-  const primaryItinerary = pickPrimaryItinerary(itineraries);
-  const orderedItineraries = primaryItinerary
-    ? [primaryItinerary, ...(itineraries || []).filter((i) => i !== primaryItinerary)]
-    : itineraries || [];
+  const trip = tripLike?.trip || tripLike || {};
+  const active = pickActiveItinerary(itineraries);
+  const ordered = active ? [active, ...itineraries.filter((i) => i !== active)] : [];
+  const legs = ordered.flatMap((i) => i.legs || []);
+  const planned = legs.map((l) => l.supplier_meta?.destination).find(Boolean) || '';
+  const texts = [planned, trip.title, ...ordered.map((i) => i.summary), ...legs.map((l) => l.title)];
+  const city = texts.map(matchCity).find(Boolean) || planned;
 
-  const allLegs = orderedItineraries.flatMap((i) => i?.legs || []);
-  const flightLegs = allLegs.filter((l) => l.kind === 'FLIGHT');
-  const metaDestinations = allLegs
-    .map((l) => l.supplier_meta?.destination)
-    .filter(Boolean);
-
-  const textSources = [
-    ...metaDestinations,
-    tripObj.title,
-    ...orderedItineraries.map((i) => i.summary),
-    ...allLegs.map((l) => l.title),
-  ].filter(Boolean);
-
-  let matched = null;
-  for (const src of textSources) {
-    matched = matchCityEntry(src);
-    if (matched) break;
+  const origins = [];
+  for (const m of tripLike?.members || []) {
+    const name = (m.joining_city || '').trim();
+    if (!name || name.toLowerCase() === city.toLowerCase()) continue;
+    const known = origins.find((o) => o.city.toLowerCase() === name.toLowerCase());
+    if (known) known.names.push(m.full_name.split(' ')[0]);
+    else origins.push({ city: name, names: [m.full_name.split(' ')[0]] });
   }
-
-  const seenOrigins = new Set();
-  const memberOrigins = [];
-  for (const m of members) {
-    const cityName = (m?.joining_city || '').trim();
-    if (!cityName) continue;
-    const entry = matchCityEntry(cityName);
-    const iata = entry ? entry.iata : getCityIata(cityName);
-    if (!iata || (matched && iata === matched.iata)) continue;
-    const key = `${iata}:${cityName.toLowerCase()}`;
-    if (seenOrigins.has(key)) continue;
-    seenOrigins.add(key);
-    memberOrigins.push({
-      userId: m.user_id,
-      fullName: m.full_name || 'Member',
-      city: entry ? entry.name : cityName,
-      iata,
-    });
-  }
-
-  const joiningCity = members[0]?.joining_city || '';
-  const originMatch = matchCityEntry(joiningCity);
-
-  const fallbackDate = (offsetDays) =>
-    new Date(Date.now() + offsetDays * 86400000).toISOString().slice(0, 10);
-
-  const startDate = tripObj.start_date ? String(tripObj.start_date).slice(0, 10) : fallbackDate(7);
-  const endDate = tripObj.end_date ? String(tripObj.end_date).slice(0, 10) : fallbackDate(10);
 
   return {
-    tripId: tripObj.trip_id || null,
-    title: tripObj.title || 'Selected Trip',
-    cityKey: matched ? matched.id : 'goa',
-    cityName: matched ? matched.name : (tripObj.title || 'Destination'),
-    destIata: matched ? matched.iata : 'GOI',
-    originIata: memberOrigins[0]?.iata || (originMatch && originMatch.iata !== matched?.iata ? originMatch.iata : 'DEL'),
-    memberOrigins,
-    flightLegs,
-    primaryItinerary,
-    startDate,
-    endDate,
+    title: trip.title || '',
+    city, // empty when the trip does not say where it is going
+    origins,
+    activeItinerary: active,
+    startDate: String(trip.start_date || dayKey()).slice(0, 10),
+    endDate: String(trip.end_date || trip.start_date || dayKey()).slice(0, 10),
   };
-}
-
-export function filterFlightsForTrip(
-  overheadFlights = [],
-  { tripFlightLegs = [], fareFlights = [], showAll = false } = {}
-) {
-  const list = Array.isArray(overheadFlights) ? overheadFlights : [];
-  if (showAll) return list;
-
-  const targetCodes = new Set();
-  const targetNames = new Set();
-  const targetCallsigns = new Set();
-
-  const registerCarrierText = (text = '') => {
-    const lower = String(text || '').toLowerCase();
-    for (const alias of AIRLINE_ALIASES) {
-      if (alias.keywords.some((kw) => lower.includes(kw))) {
-        targetCodes.add(alias.code);
-        targetNames.add(alias.name.toLowerCase());
-      }
-    }
-    const flightNoMatches = String(text || '').toUpperCase().match(/\b([A-Z0-9]{2})[-\s]?(\d{2,4})\b/g) || [];
-    for (const m of flightNoMatches) {
-      targetCallsigns.add(m.replace(/[-\s]/g, ''));
-    }
-  };
-
-  for (const leg of tripFlightLegs || []) {
-    registerCarrierText(leg.title);
-    registerCarrierText(leg.supplier_meta?.airline);
-    registerCarrierText(leg.supplier_meta?.flight_number);
-  }
-  for (const f of fareFlights || []) {
-    registerCarrierText(f.airline);
-    registerCarrierText(f.flight_number);
-  }
-
-  const hasTripSpecificCarriers = targetCodes.size > 0 || targetNames.size > 0 || targetCallsigns.size > 0;
-  return list.filter((f) => {
-    const code = String(f.airline_code || '').toUpperCase();
-    const name = String(f.airline || '').toLowerCase();
-    const cs = String(f.callsign || '').toUpperCase().replace(/[-\s]/g, '');
-
-    if (hasTripSpecificCarriers) {
-      return (
-        targetCodes.has(code) ||
-        targetNames.has(name) ||
-        targetCallsigns.has(cs)
-      );
-    }
-    return INDIAN_CARRIER_CODES.has(code);
-  });
-}
-
-export function formatTripWindow(startDate, endDate) {
-  if (!startDate) return 'Dates flexible';
-  const s = String(startDate).slice(0, 10);
-  const e = endDate ? String(endDate).slice(0, 10) : '';
-  return e ? `${s} to ${e}` : s;
-}
-
-export function groupItemsByTrip(items = [], trips = [], getTripId = (x) => x?.trip_id) {
-  const tripMap = new Map(
-    (trips || []).map((t) => [Number(t.trip_id), { trip: t, items: [] }])
-  );
-  const ungrouped = [];
-
-  for (const item of items || []) {
-    const rawId = getTripId(item);
-    const tid = rawId != null ? Number(rawId) : null;
-    if (tid && tripMap.has(tid)) {
-      tripMap.get(tid).items.push(item);
-    } else if (tid && item?.trip_title) {
-      const entry = { trip: { trip_id: tid, title: item.trip_title }, items: [item] };
-      tripMap.set(tid, entry);
-    } else {
-      ungrouped.push(item);
-    }
-  }
-
-  const groups = Array.from(tripMap.values()).filter((g) => g.items.length > 0);
-  if (ungrouped.length > 0) {
-    groups.push({ trip: { trip_id: null, title: 'General / Unlinked' }, items: ungrouped });
-  }
-  return groups;
 }

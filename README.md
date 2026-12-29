@@ -18,15 +18,15 @@ Full engineering documentation is included for future development and evaluation
 
 ---
 
-## Quick Start (Docker Compose)
+## Quick Start (Docker)
 
 ```bash
-cp .env.example .env
-docker compose up --build
+bash start_demo.sh
 ```
 
-- **Frontend Workspace**: `http://localhost:5173`
-- **FastAPI OpenAPI Docs**: `http://localhost:8000/docs`
+The script creates `.env` if needed, starts everything and prints the address (`http://localhost:5173` by default). Use `bash start_demo.sh --fresh` to erase local data and reload the demo trip with new dates. Ports can be changed in `docker-compose.override.yml`.
+
+See [`docs/VIVA_DEMO_GUIDE.md`](docs/VIVA_DEMO_GUIDE.md) for the demo script.
 
 ### Seeded Accounts (Password: `yatra123`)
 

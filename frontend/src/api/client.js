@@ -1,11 +1,9 @@
-/**
- * Yatra API Client
- *
- * Strict single-source-of-truth HTTP client targeting the FastAPI + PostgreSQL backend.
- * Zero mock datasets or silent in-memory fallbacks.
- */
+/** Calls to the Yatra backend, and the signed-in session kept in this browser. */
 
 export const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+
+/** One-click demo accounts: on in local development and the local Docker demo, off on a public site. */
+export const SHOW_QUICK_LOGIN = import.meta.env.DEV || import.meta.env.VITE_SHOW_QUICK_LOGIN === 'true';
 
 export function apiUrl(path) {
   if (!path || path.startsWith('http://') || path.startsWith('https://')) return path;
@@ -76,10 +74,7 @@ export function clearAuthSession() {
 }
 
 export async function clerkSync(clerkUser, sessionToken) {
-  const email =
-    clerkUser?.primaryEmailAddress?.emailAddress ||
-    clerkUser?.emailAddresses?.[0]?.emailAddress ||
-    `${clerkUser.id}@clerk.local`;
+  const email = clerkUser?.primaryEmailAddress?.emailAddress || clerkUser?.emailAddresses?.[0]?.emailAddress || `${clerkUser.id}@clerk.local`;
   const fullName = clerkUser?.fullName || clerkUser?.firstName || 'Traveler';
   const clerkId = clerkUser?.id || '';
   const avatarUrl = clerkUser?.imageUrl || '';
@@ -110,6 +105,13 @@ export function getStoredUser() {
   }
 }
 
+/** Turn a validation error from the server into one readable sentence. */
+function validationMessage(detail) {
+  const first = detail[0] || {};
+  const field = (first.loc || []).filter((part) => part !== 'body').join(' ').replace(/_/g, ' ');
+  return `${field ? `${field.charAt(0).toUpperCase()}${field.slice(1)}: ` : ''}${first.msg || 'Please check what you entered.'}`;
+}
+
 export async function apiRequest(path, options = {}) {
   const token = getToken();
   const headers = {
@@ -118,43 +120,30 @@ export async function apiRequest(path, options = {}) {
     ...(options.headers || {}),
   };
 
-  const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  let res;
+  try {
+    res = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  } catch {
+    throw new Error('Cannot reach the Yatra server. Check that it is running, then try again.');
+  }
   const text = await res.text();
   let data = null;
   try {
     data = text ? JSON.parse(text) : null;
   } catch {
-    data = { detail: text };
+    data = null;
   }
+  if (res.ok) return data;
 
-  if (!res.ok) {
-    const msg =
-      typeof data?.detail === 'string'
-        ? data.detail
-        : data?.detail?.message || `HTTP ${res.status}`;
-    if (res.status === 401 && !path.startsWith('/api/auth/')) {
-      notifyAuthExpired(msg);
-    }
-    const err = new Error(msg);
-    err.status = res.status;
-    err.pgDetail = typeof data?.detail === 'object' ? data.detail : null;
-    throw err;
-  }
-  return data;
-}
-
-export async function settleSplitTransfer(tripId, settlement, paymentDetails) {
-  return apiRequest('/api/expenses', {
-    method: 'POST',
-    body: JSON.stringify({
-      trip_id: tripId,
-      payer_id: settlement.from_user_id,
-      description: `Settlement: ${settlement.from_name} -> ${settlement.to_name} (${paymentDetails.payment_id})`,
-      amount: Number(settlement.amount_inr),
-      currency: 'INR',
-      fx_to_inr: 1.0,
-      rule: 'EXACT',
-      exact_shares: { [settlement.to_user_id]: Number(settlement.amount_inr) },
-    }),
-  });
+  const detail = data?.detail;
+  const message =
+    (typeof detail === 'string' && detail) ||
+    (Array.isArray(detail) && validationMessage(detail)) ||
+    detail?.message ||
+    (res.status >= 500 ? 'The Yatra server had a problem. Please try again.' : `Request failed (${res.status}).`);
+  if (res.status === 401 && !path.startsWith('/api/auth/')) notifyAuthExpired(message);
+  const err = new Error(message);
+  err.status = res.status;
+  err.pgDetail = detail && typeof detail === 'object' && !Array.isArray(detail) ? detail : null;
+  throw err;
 }

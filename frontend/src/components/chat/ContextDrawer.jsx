@@ -17,7 +17,8 @@ import {
   X,
 } from 'lucide-react';
 import { chatApi } from '../../api/chatApi';
-import { apiUrl } from '../../api/client';
+import { apiRequest } from '../../api/client';
+import { fmtWhen, inr, legLabel, legWhen, statusLabel } from '../../utils/format';
 
 const STATUS_STYLES = {
   PROPOSED: 'bg-block-lime text-black border-hairline',
@@ -28,17 +29,6 @@ const STATUS_STYLES = {
   REJECTED: 'bg-surface-soft text-black/45 border-hairline line-through',
 };
 
-function formatDateTimeShort(iso) {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  return d.toLocaleString([], {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
 
 export default function ContextDrawer({
   activeTab, // 'PLAN' | 'TASKS' | 'INFO' | null
@@ -90,23 +80,14 @@ export default function ContextDrawer({
   const [copiedCode, setCopiedCode] = useState('');
   const [inviteEmail, setInviteEmail] = useState('');
   const [sendingInvite, setSendingInvite] = useState(false);
-  const [emailInvitesEnabled, setEmailInvitesEnabled] = useState(false);
+  const [canEmailInvites, setCanEmailInvites] = useState(false);
+  useEffect(() => {
+    apiRequest('/api/health').then((h) => setCanEmailInvites(Boolean(h.email_invites_configured))).catch(() => {});
+  }, []);
+  const inviteLink = (code) => `${window.location.origin}/?invite=${encodeURIComponent(code)}`;
   const [summarizing, setSummarizing] = useState(false);
   const [planPrompt, setPlanPrompt] = useState('');
   const [planBusy, setPlanBusy] = useState(false);
-
-  useEffect(() => {
-    let active = true;
-    fetch(apiUrl('/api/health'))
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (active && data) setEmailInvitesEnabled(Boolean(data.email_invites_configured));
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, []);
 
   useEffect(() => {
     if (conversation) {
@@ -271,10 +252,6 @@ export default function ContextDrawer({
     }
   }
 
-  function buildInviteLink(code) {
-    return `${window.location.origin}/?invite=${encodeURIComponent(code)}`;
-  }
-
   async function handleGenerateInviteCode() {
     try {
       const res = await chatApi.createInvitation(conversation.conversation_id, {
@@ -284,12 +261,11 @@ export default function ContextDrawer({
       const code = res?.invitation?.invite_code;
       await onRefreshInvitations();
       if (code) {
-        const link = buildInviteLink(code);
-        await navigator.clipboard.writeText(link);
+        await navigator.clipboard.writeText(inviteLink(code));
         setCopiedCode(code);
         setTimeout(() => setCopiedCode(''), 2000);
       }
-      onSuccessNotice?.('Shareable invite link copied.');
+      onSuccessNotice?.('Invite link copied.');
     } catch (err) {
       onError?.(err.message);
     }
@@ -424,10 +400,10 @@ export default function ContextDrawer({
                   <div className="p-3 bg-block-lime/60 border border-hairline rounded-xl space-y-2">
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-bold text-black">
-                        {itin ? `Plan v${itin.version} · ${itin.status}` : 'No Plan Yet'}
+                        {itin ? `Plan v${itin.version} · ${statusLabel(itin.status)}` : 'No plan yet'}
                       </span>
                       <span className="text-[11px] font-mono font-bold text-black">
-                        INR {Number(r.total_cost_inr || 0).toLocaleString()}
+                        {inr(r.total_cost_inr)}
                       </span>
                     </div>
                     <div className="grid grid-cols-4 gap-1 text-center text-[10px] font-semibold">
@@ -435,7 +411,7 @@ export default function ContextDrawer({
                         { label: 'Draft', ok: r.has_itinerary },
                         { label: `Spots (${r.leg_count || 0})`, ok: (r.leg_count || 0) > 0 },
                         { label: `Tickets (${r.active_holds_count || 0})`, ok: (r.active_holds_count || 0) > 0 },
-                        { label: `Votes (${r.approve_count || 0}/${r.required_votes || r.member_count || 0})`, ok: Boolean(r.quorum_met ?? r.all_members_accepted) },
+                        { label: `Votes (${r.approve_count || 0}/${r.required_votes || 0})`, ok: r.quorum_met },
                       ].map((step) => (
                         <div
                           key={step.label}
@@ -542,8 +518,8 @@ export default function ContextDrawer({
                           <div key={leg.leg_id} className="p-2.5 rounded-xl border border-hairline bg-surface-soft/50 space-y-1">
                             <div className="flex items-start justify-between gap-2">
                               <div className="min-w-0">
-                                <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-black text-white mr-1.5">
-                                  {leg.kind}
+                                <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded bg-white border border-hairline mr-1.5">
+                                  {legLabel(leg)}
                                 </span>
                                 <span className="text-xs font-semibold text-black">{leg.title}</span>
                               </div>
@@ -559,9 +535,9 @@ export default function ContextDrawer({
                               )}
                             </div>
                             <div className="flex items-center justify-between text-[11px] text-black/60">
-                              <span>{formatDateTimeShort(leg.span_start)}</span>
+                              <span>{legWhen(leg)}</span>
                               <span className="font-mono font-semibold text-black">
-                                INR {Number(leg.est_cost_inr || 0).toLocaleString()}
+                                {inr(leg.est_cost_inr)}
                               </span>
                             </div>
                             {heldLegIds.has(Number(leg.leg_id)) ? (
@@ -588,13 +564,13 @@ export default function ContextDrawer({
                     )}
                   </div>
 
-                  {/* Group Acceptance (All Members Required) */}
+                  {/* Group vote */}
                   {itin && (
                     <div className="p-3 rounded-xl border border-hairline bg-surface-soft space-y-2">
                       <div className="flex items-center justify-between">
-                        <span className="text-xs font-bold text-black">Group Acceptance</span>
+                        <span className="text-xs font-bold text-black">Group vote</span>
                         <span className="text-[11px] font-semibold text-black">
-                          {r.approve_count || 0}/{r.member_count || 0} accepted
+                          {r.approve_count || 0} of {r.required_votes || 0} approvals
                         </span>
                       </div>
                       {!prop ? (
@@ -603,7 +579,7 @@ export default function ContextDrawer({
                           onClick={() => onProposePlan?.(itin.itinerary_id)}
                           className="w-full py-1.5 rounded-pill bg-black text-white text-xs font-semibold"
                         >
-                          Start Group Acceptance Vote
+                          Start vote
                         </button>
                       ) : (
                         <>
@@ -611,7 +587,7 @@ export default function ContextDrawer({
                             {(prop.votes || []).map((v) => (
                               <div key={v.user_id} className="flex items-center justify-between text-[11px]">
                                 <span className="text-black/80">{v.full_name}</span>
-                                <span className="font-bold text-black">{v.choice}</span>
+                                <span className="font-bold text-black">{statusLabel(v.choice)}</span>
                               </div>
                             ))}
                           </div>
@@ -633,13 +609,13 @@ export default function ContextDrawer({
                                 <ThumbsDown className="w-3 h-3" />
                                 <span>Reject</span>
                               </button>
-                              {(r.quorum_met ?? r.all_members_accepted) && (
+                              {r.quorum_met && (
                                 <button
                                   type="button"
                                   onClick={() => onFinalizePlan?.(itin.itinerary_id)}
                                   className="px-3 py-1 rounded-pill bg-block-lime border border-hairline text-[11px] font-bold text-black ml-auto"
                                 >
-                                  Confirm Plan
+                                  Finish vote
                                 </button>
                               )}
                             </div>
@@ -650,12 +626,12 @@ export default function ContextDrawer({
                               onClick={() => onPayPlan?.(itin.itinerary_id)}
                               className="w-full py-2 rounded-pill bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center justify-center gap-1.5"
                             >
-                              <span>Pay &amp; Book (INR {Number(r.total_cost_inr || 0).toLocaleString()})</span>
+                              <span>Pay what is left and book</span>
                             </button>
                           )}
                           {itin.status === 'CONFIRMED' && (
                             <div className="px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold text-center">
-                              Paid &amp; Confirmed
+                              Paid and booked
                             </div>
                           )}
                         </>
@@ -771,7 +747,7 @@ export default function ContextDrawer({
 
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-black/60">
                         <span>{t.assignee_name || 'Unassigned'}</span>
-                        {t.due_at && <span>Due {formatDateTimeShort(t.due_at)}</span>}
+                        {t.due_at && <span>Due {fmtWhen(t.due_at)}</span>}
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2">
@@ -1103,26 +1079,20 @@ export default function ContextDrawer({
                   </form>
                 )}
 
-                {emailInvitesEnabled ? (
-                  <form onSubmit={handleEmailInvite} className="flex items-center gap-2">
-                    <input
-                      type="email"
-                      aria-label="Invite by email"
-                      placeholder="teammate@example.com"
-                      value={inviteEmail}
-                      onChange={(event) => setInviteEmail(event.target.value)}
-                      required
-                      className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-white border border-hairline rounded-lg"
-                    />
-                    <button type="submit" disabled={sendingInvite || !inviteEmail.trim()} className="px-3 py-1.5 rounded-pill bg-black text-white text-xs font-semibold disabled:opacity-40 shrink-0">
-                      {sendingInvite ? 'Sending…' : 'Send invite'}
-                    </button>
-                  </form>
-                ) : (
-                  <p className="text-[11px] text-black/60 leading-snug">
-                    Share an invite link below via WhatsApp, Discord, or email. Friends sign in and join automatically.
-                  </p>
-                )}
+                {canEmailInvites && <form onSubmit={handleEmailInvite} className="flex items-center gap-2">
+                  <input
+                    type="email"
+                    aria-label="Invite by email"
+                    placeholder="teammate@example.com"
+                    value={inviteEmail}
+                    onChange={(event) => setInviteEmail(event.target.value)}
+                    required
+                    className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-white border border-hairline rounded-lg"
+                  />
+                  <button type="submit" disabled={sendingInvite || !inviteEmail.trim()} className="px-3 py-1.5 rounded-pill bg-black text-white text-xs font-semibold disabled:opacity-40 shrink-0">
+                    {sendingInvite ? 'Sending…' : 'Send invite'}
+                  </button>
+                </form>}
 
                 <button
                   type="button"
@@ -1132,12 +1102,12 @@ export default function ContextDrawer({
                   {copiedCode ? (
                     <>
                       <Check className="w-3.5 h-3.5 text-emerald-600" />
-                      <span>Copied Link: {copiedCode}</span>
+                      <span>Link copied</span>
                     </>
                   ) : (
                     <>
                       <KeyRound className="w-3.5 h-3.5" />
-                      <span>Create &amp; Copy Invite Link</span>
+                      <span>Create &amp; copy invite link</span>
                     </>
                   )}
                 </button>
@@ -1158,7 +1128,7 @@ export default function ContextDrawer({
                               type="button"
                               onClick={async () => {
                                 try {
-                                  await navigator.clipboard.writeText(buildInviteLink(inv.invite_code));
+                                  await navigator.clipboard.writeText(inviteLink(inv.invite_code));
                                   onSuccessNotice?.('Invite link copied.');
                                 } catch (err) {
                                   onError?.(err.message || 'Could not copy the invite link.');

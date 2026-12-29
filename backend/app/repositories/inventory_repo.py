@@ -2,6 +2,7 @@ from datetime import datetime
 from typing import Any
 
 from app.core.db import get_pg_conn
+from app.core.exceptions import ConflictError, NotFoundError
 
 
 def list_suppliers() -> list[dict[str, Any]]:
@@ -15,7 +16,7 @@ def list_pois() -> list[dict[str, Any]]:
     with get_pg_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT p.*, s.name AS supplier_name "
+                "SELECT p.*, s.name AS supplier_name, s.kind AS supplier_kind "
                 "FROM poi p LEFT JOIN supplier s ON s.supplier_id = p.supplier_id "
                 "ORDER BY p.poi_id ASC"
             )
@@ -43,11 +44,13 @@ def create_poi(
             return row
 
 
-def list_slots() -> list[dict[str, Any]]:
+def list_slots(include_past: bool = False) -> list[dict[str, Any]]:
+    """Slots that can still be booked; include_past also returns the ones already over."""
     with get_pg_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT * FROM slot_availability ORDER BY window_start ASC")
-            return cur.fetchall()
+        return conn.execute(
+            "SELECT * FROM slot_availability WHERE %s OR window_start > NOW() ORDER BY window_start, slot_id",
+            (include_past,),
+        ).fetchall()
 
 
 def create_slot(
@@ -94,7 +97,7 @@ def list_trip_holds(trip_id: int) -> list[dict[str, Any]]:
     with get_pg_conn() as conn:
         return conn.execute(
             """
-            SELECT sh.*, cs.circuit, p.name AS poi_name
+            SELECT sh.*, cs.circuit, cs.price_inr, p.name AS poi_name
             FROM slot_hold sh LEFT JOIN itinerary_leg l ON l.leg_id = sh.leg_id
             LEFT JOIN itinerary i ON i.itinerary_id = l.itinerary_id
             JOIN capacity_slot cs ON cs.slot_id = sh.slot_id JOIN poi p ON p.poi_id = cs.poi_id
@@ -113,7 +116,8 @@ def list_trip_slots(trip_id: int) -> list[dict[str, Any]]:
             FROM itinerary_leg l JOIN itinerary i USING (itinerary_id)
             JOIN slot_availability availability ON availability.slot_id = l.slot_id
             WHERE i.itinerary_id = (
-                SELECT itinerary_id FROM itinerary WHERE trip_id = %s ORDER BY version DESC LIMIT 1
+                SELECT itinerary_id FROM itinerary WHERE trip_id = %s
+                ORDER BY status = 'CONFIRMED' DESC, status = 'APPROVED' DESC, version DESC LIMIT 1
             )
             ORDER BY availability.window_start, l.leg_id
             """, (trip_id,),
@@ -124,10 +128,21 @@ def create_hold(slot_id: int, seats: int, leg_id: int | None) -> dict[str, Any]:
     with get_pg_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "UPDATE slot_hold SET state = 'EXPIRED' "
-                "WHERE slot_id = %s AND state = 'HELD' AND held_until < NOW()",
-                (slot_id,),
+                "SELECT lower(entry_window) <= NOW() AS started FROM capacity_slot WHERE slot_id = %s", (slot_id,)
             )
+            slot = cur.fetchone()
+            if not slot:
+                raise NotFoundError("Ticket slot not found.")
+            if slot["started"]:
+                raise ConflictError("This ticket slot has already started. Pick a later one.")
+            if leg_id is not None:
+                cur.execute(
+                    "SELECT 1 FROM slot_hold WHERE leg_id = %s AND "
+                    "(state = 'CONFIRMED' OR (state = 'HELD' AND held_until > NOW()))",
+                    (leg_id,),
+                )
+                if cur.fetchone():
+                    raise ConflictError("Seats are already reserved for this activity.")
             cur.execute(
                 "INSERT INTO slot_hold (slot_id, leg_id, seats, state) "
                 "VALUES (%s, %s, %s, 'HELD') RETURNING *",
@@ -159,6 +174,14 @@ def expire_stale_holds() -> list[int]:
             return ids
 
 
+# Everyday chat words that say nothing about which place is meant.
+_SEARCH_FILLER = frozenset(
+    "@copilot @agent add all and are book can for from going group hold include let "
+    "like our place plan please schedule see seats spot the ticket tickets trip "
+    "visit visiting want wants will with would".split()
+)
+
+
 def search_pois_and_slots(
     query_text: str = "",
     city: str | None = None,
@@ -167,7 +190,9 @@ def search_pois_and_slots(
     """Find matching POIs and their available capacity slots."""
     pois = list_pois()
     slots = list_slots()
-    q_tokens = [tok for tok in (query_text or "").lower().replace(",", " ").split() if len(tok) >= 3]
+    q_tokens = [tok for tok in (query_text or "").lower().replace(",", " ").split() if len(tok) >= 3 and tok not in _SEARCH_FILLER]
+    if (query_text or "").strip() and not q_tokens:
+        return []
     city_l = (city or "").strip().lower()
 
     slots_by_poi: dict[int, list[dict[str, Any]]] = {}
@@ -207,3 +232,4 @@ def search_pois_and_slots(
 
     scored.sort(key=lambda item: (-item[0], int(item[1]["poi_id"])))
     return [item[1] for item in scored]
+

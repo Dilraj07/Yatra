@@ -53,8 +53,9 @@ def test_rule4_gist_exclusion_blocks_overlapping_leg_participant():
         with conn.cursor() as cur:
             cur.execute(
                 "INSERT INTO itinerary_leg (itinerary_id, seq, kind, title, span, est_cost_inr) "
-                "VALUES (1, 99, 'ACTIVITY', 'Conflicting Overlap Activity', "
-                "tstzrange('2026-12-18 08:00:00+05:30', '2026-12-18 09:30:00+05:30'), 500) RETURNING leg_id"
+                "SELECT itinerary_leg.itinerary_id, 99, 'ACTIVITY', 'Conflicting Overlap Activity', itinerary_leg.span, 500 "
+                "FROM itinerary_leg JOIN leg_participant USING (leg_id) WHERE user_id = 1 AND itinerary_leg.itinerary_id = 1 "
+                "ORDER BY seq LIMIT 1 RETURNING leg_id"
             )
             leg_id = cur.fetchone()[0]
             with pytest.raises(psycopg.errors.ExclusionViolation) as exc:

@@ -1,19 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import { Bell, Plus, Search, Users } from 'lucide-react';
+import { dayKey, fmtDay, fmtTime, plainText } from '../../utils/format';
 
 function formatShortTime(iso) {
   if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  const now = new Date();
-  const sameDay =
-    d.getDate() === now.getDate() &&
-    d.getMonth() === now.getMonth() &&
-    d.getFullYear() === now.getFullYear();
-  if (sameDay) {
-    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  }
-  return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  return dayKey(iso) === dayKey() ? fmtTime(iso) : fmtDay(iso).replace(/ \d{4}$/, '');
 }
 
 function getInitials(name = '') {
@@ -100,8 +91,8 @@ export default function ConversationSidebar({
             const title = conv.display_title || conv.title;
             const unread = Number(conv.unread_count || 0);
             const lastPreview = conv.last_message_body
-              ? `${conv.last_message_sender ? `${conv.last_message_sender.split(' ')[0]}: ` : ''}${conv.last_message_body}`
-              : 'Tap to start talking';
+              ? `${conv.last_message_sender ? `${conv.last_message_sender.split(' ')[0]}: ` : ''}${plainText(conv.last_message_body)}`
+              : 'No messages yet';
 
             return (
               <button

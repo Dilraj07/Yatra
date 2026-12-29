@@ -1,227 +1,167 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { apiRequest } from '../api/client';
+import AllTrips from './AllTrips';
+import ConfirmButton from './ConfirmButton';
 import TripContextBar from './TripContextBar';
-import { formatTripWindow, inferTripContext } from '../utils/tripUtils';
+import { inferTripContext, pickEditableItinerary } from '../utils/tripUtils';
+import { dayKey, fmtSpan, inr, statusLabel } from '../utils/format';
+
+/** Minutes and seconds until a held ticket goes back on sale. */
+function Countdown({ until, onEnd }) {
+  const [now, setNow] = useState(Date.now());
+  const left = Math.max(0, Math.floor((new Date(until) - now) / 1000));
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  useEffect(() => { if (left === 0) onEnd(); }, [left === 0]); // eslint-disable-line react-hooks/exhaustive-deps
+  const h = Math.floor(left / 3600);
+  const mm = String(Math.floor((left % 3600) / 60)).padStart(2, '0');
+  const ss = String(left % 60).padStart(2, '0');
+  return <span className="tabular-nums">Held for {h ? `${h}:` : ''}{mm}:{ss}</span>;
+}
 
 export default function OperatorSection({
-  activeTripId,
-  tripDetail,
-  trips = [],
-  itineraries = [],
-  groupedOverview = [],
-  slots = [],
-  holds = [],
-  memberCount = 1,
-  onOpenBookings,
-  onSelectTrip,
-  onRefresh,
-  notify,
+  activeTripId, tripDetail, trips = [], itineraries = [], groupedOverview = [], slots = [], holds = [], onOpenBookings, onSelectTrip, onRefresh, notify,
 }) {
+  const ctx = useMemo(() => inferTripContext(tripDetail, itineraries), [tripDetail, itineraries]);
+  const members = tripDetail?.members || [];
+  const cancelled = tripDetail?.trip?.status === 'CANCELLED';
+  const editable = cancelled ? null : pickEditableItinerary(itineraries);
+  const plannedSlots = new Set((editable?.legs || []).map((l) => l.slot_id).filter(Boolean));
+
   const [viewMode, setViewMode] = useState('active');
   const [seatsByLeg, setSeatsByLeg] = useState({});
-  const [pending, setPending] = useState(null);
-  const [livePlaces, setLivePlaces] = useState([]);
-  const [discovering, setDiscovering] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [allSlots, setAllSlots] = useState(null);
+  const [city, setCity] = useState(ctx.city);
+  const [tripDatesOnly, setTripDatesOnly] = useState(true);
 
-  const tripCtx = useMemo(() => inferTripContext(tripDetail, itineraries), [tripDetail, itineraries]);
+  useEffect(() => {
+    apiRequest('/api/inventory/slots').then(setAllSlots).catch((err) => { setAllSlots([]); notify('error', err.message); });
+  }, [holds, notify]);
 
-  async function discoverMonumentPois() {
-    setDiscovering(true);
+  const cities = useMemo(() => [...new Set((allSlots || []).map((s) => s.city).filter(Boolean))].sort(), [allSlots]);
+  const shown = (allSlots || []).filter((s) => {
+    const day = dayKey(s.window_start);
+    return (!city || s.city.toLowerCase() === city.toLowerCase()) && (!tripDatesOnly || (day >= ctx.startDate && day <= ctx.endDate));
+  });
+
+  async function run(action, message) {
+    setBusy(true);
     try {
-      const res = await apiRequest(`/api/radar/places?city=${encodeURIComponent(tripCtx.cityName || 'Goa')}&limit=6`);
-      setLivePlaces(res?.places || []);
-      if (!(res?.places || []).length) {
-        notify('error', `No live attractions found near ${tripCtx.cityName}.`);
-      }
+      await action();
+      notify('success', message);
     } catch (err) {
-      notify('error', err.message);
+      notify('error', err.message, err.pgDetail);
     } finally {
-      setDiscovering(false);
+      setBusy(false);
+      await onRefresh(activeTripId);
     }
   }
 
-  async function saveLivePoi(place) {
-    if (!Number.isFinite(place.lat) || !Number.isFinite(place.lon)) return;
-    setPending(`poi-${place.name}`);
-    try {
-      await apiRequest('/api/inventory/pois', {
-        method: 'POST',
-        body: JSON.stringify({
-          name: place.name,
-          city: tripCtx.cityName || 'Goa',
-          lat: place.lat,
-          lon: place.lon,
-          capacity_managed: true,
-          description: `${place.category || 'Attraction'} discovered via live OSM Overpass`,
+  const reserve = (slot, seats) =>
+    run(() => apiRequest('/api/inventory/holds', { method: 'POST', body: JSON.stringify({ slot_id: slot.slot_id, leg_id: slot.leg_id, seats }) }), `${seats} ${seats === 1 ? 'seat' : 'seats'} held. Pay for the plan before the hold runs out.`);
+
+  const addToPlan = (slot) =>
+    run(
+      () =>
+        apiRequest(`/api/itineraries/${editable.itinerary_id}/legs`, {
+          method: 'POST',
+          body: JSON.stringify({
+            kind: 'ATTRACTION',
+            poi_id: slot.poi_id,
+            slot_id: slot.slot_id,
+            title: `${slot.poi_name}: ${slot.circuit}`.slice(0, 180),
+            span_start: slot.window_start,
+            span_end: slot.window_end,
+            est_cost_inr: Number(slot.price_inr) * members.length,
+            participant_ids: members.map((m) => m.user_id),
+            supplier_meta: { seats: members.length, price_source: 'ticket_price', destination: slot.city },
+          }),
         }),
-      });
-      notify('success', `Saved "${place.name}" into PostgreSQL POI inventory.`);
-      await onRefresh(activeTripId);
-    } catch (err) {
-      notify('error', err.message, err.pgDetail);
-    } finally {
-      setPending(null);
-    }
-  }
-
-  const groupedTripHolds = useMemo(
-    () => (groupedOverview || []).filter((g) => (g.holds || []).length > 0),
-    [groupedOverview]
-  );
-
-  async function reserve(slot, seats) {
-    setPending(`leg-${slot.leg_id}`);
-    try {
-      await apiRequest('/api/inventory/holds', {
-        method: 'POST',
-        body: JSON.stringify({ slot_id: slot.slot_id, leg_id: slot.leg_id, seats }),
-      });
-      notify('success', `Reserved ${seats} ${seats === 1 ? 'seat' : 'seats'} for this trip.`);
-      await onRefresh(activeTripId);
-    } catch (err) {
-      notify('error', err.message, err.pgDetail);
-    } finally {
-      setPending(null);
-    }
-  }
-
-  async function release(holdId) {
-    setPending(`hold-${holdId}`);
-    try {
-      await apiRequest(`/api/inventory/holds/${holdId}/release`, { method: 'POST' });
-      notify('success', 'Reservation released.');
-      await onRefresh(activeTripId);
-    } catch (err) {
-      notify('error', err.message, err.pgDetail);
-    } finally {
-      setPending(null);
-    }
-  }
+      `Added to Plan v${editable.version}.`
+    );
 
   return (
-    <div className="color-block bg-block-coral space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="display-lg">Entry Tickets</h2>
+    <div className="color-block bg-block-coral space-y-6">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="display-lg">Entry tickets</h2>
+          <p className="text-sm text-ink/70 mt-1">Timed tickets for monuments. Holding seats keeps them for you while the group pays.</p>
+        </div>
         <button type="button" className="btn-secondary" onClick={onOpenBookings}>Open Bookings &amp; Pay</button>
       </div>
 
-      <TripContextBar
-        tripDetail={tripDetail}
-        itineraries={itineraries}
-        tripsCount={trips.length}
-        viewMode={viewMode}
-        onViewModeChange={setViewMode}
-      />
+      <TripContextBar tripDetail={tripDetail} itineraries={itineraries} tripsCount={trips.length} viewMode={viewMode} onViewModeChange={setViewMode} />
 
       {viewMode === 'grouped' ? (
-        <div className="space-y-4">
-          {groupedTripHolds.length === 0 ? (
-            <div className="editorial-card p-6 text-sm text-black/60 text-center">
-              No ticket reservations recorded yet across your trips.
-            </div>
-          ) : (
-            groupedTripHolds.map((grp) => (
-              <div key={grp.trip_id} className="editorial-card space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-hairline-soft">
-                  <div>
-                    <span className="font-bold text-sm text-black">{grp.title}</span>
-                    <span className="text-xs font-mono text-black/55 ml-2">
-                      {formatTripWindow(grp.start_date, grp.end_date)}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onSelectTrip?.(Number(grp.trip_id));
-                      setViewMode('active');
-                    }}
-                    className="btn-secondary text-xs py-1 px-2.5 cursor-pointer"
-                  >
-                    Open Trip
-                  </button>
+        <AllTrips groups={groupedOverview} activeTripId={activeTripId} onOpen={(id) => { onSelectTrip(id); setViewMode('active'); }}>
+          {(g) =>
+            g.holds.length === 0 ? (
+              <p className="text-xs text-ink/60">No tickets held or booked.</p>
+            ) : (
+              g.holds.map((h) => (
+                <div key={h.hold_id} className="flex flex-wrap justify-between gap-2 text-sm border-t border-hairline-soft pt-2">
+                  <span>{h.poi_name}, {h.seats} {h.seats === 1 ? 'seat' : 'seats'}</span>
+                  <span className="text-ink/70">{statusLabel(h.state)}</span>
                 </div>
-                {(grp.holds || []).map((hold) => (
-                  <div key={hold.hold_id} className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline py-2 text-sm last:border-b-0">
-                    <div>
-                      <span className="font-semibold">{hold.poi_name}</span>
-                      <span className="text-xs text-black/60 ml-2">
-                        {hold.poi_city ? `${hold.poi_city} · ` : ''}{hold.circuit} · {hold.seats} seats
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-3">
-                      <span className="text-xs font-semibold">{hold.state}</span>
-                      {hold.state === 'HELD' && (
-                        <button
-                          type="button"
-                          onClick={() => release(hold.hold_id)}
-                          className="btn-secondary text-xs py-1 px-2.5"
-                          disabled={Boolean(pending)}
-                        >
-                          Release
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ))
-          )}
-        </div>
+              ))
+            )
+          }
+        </AllTrips>
       ) : (
         <>
           <section className="editorial-card space-y-3">
-            <h3 className="font-bold">Timed entry on the current itinerary</h3>
-            {!slots.length && (
-              <p className="text-sm text-black/60">
-                Add a timed-entry attraction to this trip&apos;s itinerary to reserve seats.
-              </p>
-            )}
+            <h3 className="font-bold">Tickets in your plan</h3>
+            {!slots.length && <p className="text-sm text-ink/65">No ticketed sights in the plan yet. Add one from the list below.</p>}
             {slots.map((slot) => {
-              const seats = Number(seatsByLeg[slot.leg_id] ?? memberCount);
-              const existing = holds.find(
-                (hold) => hold.leg_id === slot.leg_id && ['HELD', 'CONFIRMED'].includes(hold.state)
-              );
-              const remaining = Number(slot.seats_remaining ?? slot.capacity_total - slot.seats_taken);
-              const departure = slot.window_start && new Date(slot.window_start).toLocaleString('en-IN');
+              const seats = Number(seatsByLeg[slot.leg_id] ?? members.length);
+              const hold = holds.find((h) => h.leg_id === slot.leg_id && ['HELD', 'CONFIRMED'].includes(h.state));
+              const left = Number(slot.seats_remaining ?? slot.capacity_total - slot.seats_taken);
+              const past = new Date(slot.window_start) <= new Date();
               return (
                 <form
                   key={slot.leg_id}
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    reserve(slot, seats);
-                  }}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-hairline bg-surface-soft p-3"
+                  onSubmit={(e) => { e.preventDefault(); reserve(slot, seats); }}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-md bg-surface-soft p-3"
                 >
                   <div>
                     <div className="text-sm font-semibold">{slot.leg_title || slot.poi_name}</div>
-                    <p className="text-xs text-black/65">
-                      {departure} · ₹{Number(slot.price_inr).toLocaleString('en-IN')} per seat · {remaining} available
-                    </p>
+                    <p className="text-xs text-ink/65">{fmtSpan(slot.window_start, slot.window_end)} · {inr(slot.price_inr)} each · {left} left</p>
                   </div>
-                  {existing ? (
-                    <span className="text-xs font-semibold">
-                      {existing.seats} {existing.state === 'CONFIRMED' ? 'confirmed' : 'held'}
-                    </span>
+                  {hold ? (
+                    <div className="flex flex-wrap items-center gap-3 text-sm">
+                      <span className="font-semibold">{hold.seats} {hold.seats === 1 ? 'seat' : 'seats'} {hold.state === 'CONFIRMED' ? 'booked' : ''}</span>
+                      {hold.state === 'HELD' && (
+                        <>
+                          <Countdown until={hold.held_until} onEnd={() => onRefresh(activeTripId)} />
+                          <ConfirmButton
+                            disabled={busy}
+                            question="Give these seats back?"
+                            confirmLabel="Release"
+                            onConfirm={() => run(() => apiRequest(`/api/inventory/holds/${hold.hold_id}/release`, { method: 'POST' }), 'Seats released.')}
+                            className="btn-secondary text-xs py-1.5 px-3"
+                          >
+                            Release
+                          </ConfirmButton>
+                        </>
+                      )}
+                    </div>
+                  ) : past ? (
+                    <span className="text-sm text-ink/60">Already over</span>
                   ) : (
                     <div className="flex items-center gap-2">
                       <input
                         aria-label={`Seats for ${slot.poi_name}`}
                         type="number"
                         min="1"
-                        max={Math.max(remaining, 1)}
-                        value={seatsByLeg[slot.leg_id] ?? memberCount}
-                        onChange={(event) =>
-                          setSeatsByLeg((previous) => ({ ...previous, [slot.leg_id]: event.target.value }))
-                        }
-                        className="field-input w-16 text-center"
+                        max={Math.max(left, 1)}
+                        value={seatsByLeg[slot.leg_id] ?? members.length}
+                        onChange={(e) => setSeatsByLeg((prev) => ({ ...prev, [slot.leg_id]: e.target.value }))}
+                        className="field-input w-20 text-center"
                       />
-                      <button
-                        type="submit"
-                        className="btn-primary"
-                        disabled={Boolean(pending) || !Number.isInteger(seats) || seats < 1 || seats > remaining}
-                      >
-                        {pending === `leg-${slot.leg_id}` ? 'Reserving…' : 'Reserve seats'}
-                      </button>
+                      <button type="submit" className="btn-primary" disabled={busy || cancelled || !Number.isInteger(seats) || seats < 1 || seats > left}>Hold seats</button>
                     </div>
                   )}
                 </form>
@@ -230,58 +170,57 @@ export default function OperatorSection({
           </section>
 
           <section className="editorial-card space-y-3">
-            <h3 className="font-bold">Trip reservations</h3>
-            {!holds.length && <p className="text-sm text-black/60">This trip has no reservations yet.</p>}
-            {holds.map((hold) => (
-              <div key={hold.hold_id} className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline py-2 text-sm last:border-b-0">
-                <div>
-                  <span className="font-semibold">{hold.poi_name}</span> · {hold.circuit} · {hold.seats} seats
-                </div>
-                <div className="flex items-center gap-3">
-                  <span className="text-xs font-semibold">{hold.state}</span>
-                  {hold.state === 'HELD' && (
-                    <button type="button" onClick={() => release(hold.hold_id)} className="btn-secondary" disabled={Boolean(pending)}>
-                      Release
-                    </button>
-                  )}
-                </div>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h3 className="font-bold">Find entry tickets</h3>
+              <div className="flex flex-wrap items-center gap-3 text-sm">
+                <select aria-label="City" className="field-input w-auto py-1.5" value={cities.find((c) => c.toLowerCase() === city.toLowerCase()) || ''} onChange={(e) => setCity(e.target.value)}>
+                  <option value="">All cities</option>
+                  {cities.map((c) => <option key={c}>{c}</option>)}
+                </select>
+                <label className="inline-flex items-center gap-1.5"><input type="checkbox" checked={tripDatesOnly} onChange={(e) => setTripDatesOnly(e.target.checked)} /> Only trip dates</label>
               </div>
-            ))}
+            </div>
+            {allSlots === null && <p className="text-sm text-ink/60">Loading tickets…</p>}
+            {allSlots && !shown.length && <p className="text-sm text-ink/65">No tickets match. Try another city or untick Only trip dates.</p>}
+            <ul className="max-h-[28rem] overflow-y-auto">
+              {shown.slice(0, 60).map((s) => {
+                const outside = dayKey(s.window_start) < ctx.startDate || dayKey(s.window_start) > ctx.endDate;
+                const left = Number(s.seats_remaining ?? s.capacity_total - s.seats_taken);
+                return (
+                  <li key={s.slot_id} className="flex flex-wrap items-center justify-between gap-2 py-2.5 border-t border-hairline-soft text-sm">
+                    <div>
+                      <div className="font-semibold">{s.poi_name} <span className="font-normal text-ink/65">· {s.circuit}</span></div>
+                      <div className="text-xs text-ink/65">{fmtSpan(s.window_start, s.window_end)} · {inr(s.price_inr)} each · {left} left</div>
+                    </div>
+                    {plannedSlots.has(s.slot_id) ? (
+                      <span className="text-xs text-ink/60">In your plan</span>
+                    ) : outside ? (
+                      <span className="text-xs text-ink/60">Outside trip dates</span>
+                    ) : left < members.length ? (
+                      <span className="text-xs text-ink/60">Not enough seats</span>
+                    ) : editable ? (
+                      <button type="button" disabled={busy} onClick={() => addToPlan(s)} className="btn-secondary text-xs py-1.5 px-3">Add to plan</button>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+            {!editable && !cancelled && <p className="text-xs text-ink/60">{itineraries.length ? 'The plan is booked, so tickets can no longer be added.' : 'Make a plan under Itinerary first, then add tickets to it.'}</p>}
           </section>
 
-          <section className="editorial-card space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="font-bold">Live landmark discovery ({tripCtx.cityName})</h3>
-                <p className="text-xs text-black/60">Pull real monuments &amp; sights via OpenStreetMap Overpass and save to your POI catalog.</p>
-              </div>
-              <button type="button" onClick={discoverMonumentPois} disabled={discovering} className="btn-secondary text-xs">
-                {discovering ? 'Searching…' : `Find Live Sights in ${tripCtx.cityName}`}
-              </button>
-            </div>
-            {livePlaces.length > 0 && (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                {livePlaces.map((p, idx) => (
-                  <div key={`${p.name}-${idx}`} className="rounded-md border border-hairline bg-surface-soft p-3 flex items-center justify-between gap-2 text-xs">
-                    <div className="min-w-0">
-                      <div className="font-semibold truncate">{p.name}</div>
-                      <div className="text-black/60 font-mono">{p.category}</div>
-                    </div>
-                    {Number.isFinite(p.lat) && Number.isFinite(p.lon) && (
-                      <button
-                        type="button"
-                        onClick={() => saveLivePoi(p)}
-                        disabled={Boolean(pending)}
-                        className="btn-secondary text-[11px] py-1 px-2.5 shrink-0"
-                      >
-                        {pending === `poi-${p.name}` ? 'Saving…' : 'Save POI'}
-                      </button>
-                    )}
-                  </div>
+          {holds.some((h) => ['RELEASED', 'EXPIRED'].includes(h.state)) && (
+            <details className="editorial-card text-sm">
+              <summary className="font-bold cursor-pointer">Earlier holds</summary>
+              <ul className="mt-2">
+                {holds.filter((h) => ['RELEASED', 'EXPIRED'].includes(h.state)).map((h) => (
+                  <li key={h.hold_id} className="flex justify-between gap-2 py-1.5 border-t border-hairline-soft">
+                    <span>{h.poi_name}, {h.seats} {h.seats === 1 ? 'seat' : 'seats'}</span>
+                    <span className="text-ink/65">{statusLabel(h.state)}</span>
+                  </li>
                 ))}
-              </div>
-            )}
-          </section>
+              </ul>
+            </details>
+          )}
         </>
       )}
     </div>

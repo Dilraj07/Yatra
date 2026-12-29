@@ -16,6 +16,7 @@ export default function TripMap({
   hotels = [],
   liveHotels = [],
   flights = [],
+  children,
 }) {
   const containerRef = useRef(null);
   const mapRef = useRef(null);
@@ -24,12 +25,12 @@ export default function TripMap({
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return undefined;
 
-    const lat = Number.isFinite(center?.lat) ? center.lat : 15.2993;
-    const lon = Number.isFinite(center?.lon) ? center.lon : 74.124;
+    const lat = Number.isFinite(center?.lat) ? center.lat : 22.6;
+    const lon = Number.isFinite(center?.lon) ? center.lon : 79.1;
 
     const map = L.map(containerRef.current, {
       center: [lat, lon],
-      zoom: 11,
+      zoom: 5,
       scrollWheelZoom: false,
     });
 
@@ -64,7 +65,7 @@ export default function TripMap({
         fillColor: '#d9f99d',
         fillOpacity: 0.95,
       })
-        .bindPopup(`<strong>${escapeHtml(cityName || 'Destination')}</strong><br/>Radar Center`)
+        .bindPopup(`<strong>${escapeHtml(cityName || 'Destination')}</strong>`)
         .addTo(layer);
       bounds.push([center.lat, center.lon]);
     }
@@ -99,7 +100,7 @@ export default function TripMap({
         fillOpacity: 0.9,
       })
         .bindPopup(
-          `<strong>${escapeHtml(h.name)}</strong><br/>${escapeHtml(h.hotel_class || 'Live Rate')}${price ? `<br/>${escapeHtml(price)}` : ''}`
+          `<strong>${escapeHtml(h.name)}</strong><br/>${escapeHtml(h.hotel_class || '')}${price ? `<br/>${escapeHtml(price)}` : ''}`
         )
         .addTo(layer);
       bounds.push([h.lat, h.lon]);
@@ -128,34 +129,25 @@ export default function TripMap({
     }
   }, [center, cityName, hotels, liveHotels, flights]);
 
+  const key = (color, label) => (
+    <span className="inline-flex items-center gap-1.5">
+      <span className="w-2.5 h-2.5 rounded-full inline-block" style={{ backgroundColor: color }} /> {label}
+    </span>
+  );
+
   return (
-    <div className="bg-white border border-hairline rounded-2xl p-4 shadow-xs space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <span className="caption-mono font-bold text-black">LIVE OPENSTREETMAP RADAR</span>
-          <span className="text-[11px] font-mono text-black/50">
-            {cityName || 'Destination'} · No API key
-          </span>
-        </div>
-        <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-black/60">
-          <span className="inline-flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-full bg-[#0284c7] inline-block border border-[#0f172a]" />
-            OSM Stays
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-full bg-[#10b981] inline-block border border-[#064e3b]" />
-            Live INR Rates
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-full bg-[#dc2626] inline-block border border-black/20" />
-            Aircraft
-          </span>
+    <div className="editorial-card p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
+        <h3 className="font-bold">Map of {cityName}</h3>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-ink/70">
+          {key('#0284c7', 'Places to stay')}
+          {liveHotels.length > 0 && key('#10b981', 'With a price')}
+          {flights.length > 0 && key('#dc2626', 'Planes')}
+          {children}
         </div>
       </div>
-      <div
-        ref={containerRef}
-        className="w-full h-72 rounded-xl border border-hairline overflow-hidden z-0"
-      />
+      {/* isolate keeps the map's own layers under the page header */}
+      <div ref={containerRef} className="w-full h-80 rounded-xl border border-hairline overflow-hidden isolate" />
     </div>
   );
 }

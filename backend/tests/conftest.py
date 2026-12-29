@@ -27,3 +27,13 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if item.fspath.basename in _DB_INTEGRATION_FILES:
             item.add_marker(skip_pg)
+
+
+@pytest.fixture(autouse=True)
+def _no_live_model(monkeypatch):
+    """No outside accounts: tests use the rule-based planner and practice checkout, so they repeat and cost nothing."""
+    monkeypatch.setattr(settings, "openai_api_key", None)
+    monkeypatch.setattr(settings, "gemini_api_key", None)
+    monkeypatch.setattr(settings, "serpapi_api_key", None)
+    monkeypatch.setattr(settings, "razorpay_key_id", "")
+    monkeypatch.setattr(settings, "razorpay_key_secret", "")

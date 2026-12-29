@@ -1,39 +1,39 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { ShieldAlert, CheckCircle2, X } from 'lucide-react';
 
 export default function ConstraintBanner({ feedback, onClose }) {
+  const isError = feedback?.type === 'error';
+
+  useEffect(() => {
+    if (!feedback) return undefined;
+    const timer = setTimeout(onClose, isError ? 12000 : 5000);
+    return () => clearTimeout(timer);
+  }, [feedback, isError, onClose]);
+
   if (!feedback) return null;
-  const isError = feedback.type === 'error';
+  // Set when a database rule, rather than app code, refused the change.
+  const rule = feedback.pgDetail?.constraint || feedback.pgDetail?.enforced_by;
 
   return (
     <div
-      className={`fixed bottom-5 right-5 z-50 max-w-lg rounded-lg border p-4 ${
-        isError ? 'bg-canvas border-primary text-ink' : 'bg-block-mint border-ink/20 text-ink'
+      role={isError ? 'alert' : 'status'}
+      className={`fixed top-20 inset-x-4 sm:left-auto sm:right-5 sm:w-[26rem] z-50 rounded-lg border p-3.5 shadow-lg flex items-start gap-3 ${
+        isError ? 'bg-rose-50 border-rose-300 text-rose-950' : 'bg-emerald-50 border-emerald-300 text-emerald-950'
       }`}
     >
-      <div className="flex items-start gap-3">
-        {isError ? (
-          <ShieldAlert className="w-5 h-5 shrink-0 mt-0.5 text-ink" />
-        ) : (
-          <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5 text-semantic-success" />
+      {isError ? <ShieldAlert className="w-5 h-5 shrink-0" /> : <CheckCircle2 className="w-5 h-5 shrink-0" />}
+      <div className="flex-1 min-w-0 space-y-1">
+        <p className="text-sm leading-snug">{feedback.message}</p>
+        {isError && rule && (
+          <p className="text-xs opacity-75 break-words">
+            Stopped by the database rule <code>{rule}</code>
+            {feedback.pgDetail.error_code ? ` (${feedback.pgDetail.error_code})` : ''}
+          </p>
         )}
-        <div className="flex-1 space-y-1">
-          <div className="flex items-center justify-between gap-4">
-            <span className="caption-mono font-bold">
-              {isError ? 'VALIDATION NOTICE' : 'SUCCESS'}
-            </span>
-            <button onClick={onClose} aria-label="Close" className="p-1 rounded-full hover:bg-surface-soft">
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-          {feedback.pgDetail?.error_code && (
-            <span className="caption-mono inline-block bg-black text-white px-2 py-0.5 rounded-xs text-[10px]">
-              REF: {feedback.pgDetail.error_code}
-            </span>
-          )}
-          <p className="text-sm leading-snug">{feedback.message}</p>
-        </div>
       </div>
+      <button type="button" onClick={onClose} aria-label="Close message" className="p-0.5 opacity-60 hover:opacity-100">
+        <X className="w-4 h-4" />
+      </button>
     </div>
   );
 }

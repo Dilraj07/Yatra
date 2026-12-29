@@ -10,6 +10,8 @@ _ROOT_DIR = _BACKEND_DIR.parent
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
+        # docker-compose passes unset variables as "", which must not shadow aliases.
+        env_ignore_empty=True,
         env_file=(
             str(_BACKEND_DIR / ".env"),
             str(_ROOT_DIR / ".env"),
@@ -51,6 +53,8 @@ class Settings(BaseSettings):
     serpapi_api_key: str = ""
     clerk_secret_key: str = ""
     allow_sandbox_fallback: bool = True
+    # How many days ahead demo ticket slots are published; 0 turns them off.
+    demo_slot_days: int = 90
     chat_invite_base_url: str = "http://localhost:5173"
     smtp_host: str = ""
     smtp_port: int = 587

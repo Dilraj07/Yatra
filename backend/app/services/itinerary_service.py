@@ -1,7 +1,8 @@
 from typing import Any
 
 from app.core.exceptions import ConflictError, DomainError, NotFoundError
-from app.repositories import itinerary_repo
+from app.repositories import expense_repo, itinerary_repo
+from app.services import ai_planner
 from app.schemas.itinerary import ItineraryCreate, LegCreate, LegUpdate, ParticipantAdd
 
 
@@ -9,9 +10,29 @@ def create_itinerary(payload: ItineraryCreate) -> dict[str, Any]:
     return itinerary_repo.create_itinerary(payload.trip_id, payload.summary.strip())
 
 
+def _all_member_ids(itinerary_id: int) -> list[int]:
+    """Activities are for the whole group unless specific people are chosen."""
+    itin = itinerary_repo.get_itinerary(itinerary_id)
+    return expense_repo.list_trip_member_ids(int(itin["trip_id"])) if itin else []
+
+
 def add_leg(itinerary_id: int, payload: LegCreate) -> dict[str, Any]:
     if payload.span_end <= payload.span_start:
         raise DomainError("span_end must be after span_start")
+    if payload.replace_estimate:
+        people = payload.participant_ids or _all_member_ids(itinerary_id)
+        if payload.kind == "FLIGHT" and payload.supplier_meta.get("role") in ("outbound", "return"):
+            plan = ai_planner.use_live_flight(itinerary_id, {
+                "kind": "FLIGHT", "title": payload.title.strip(), "start": payload.span_start, "end": payload.span_end,
+                "est_cost_inr": payload.est_cost_inr, "supplier_meta": payload.supplier_meta,
+            }, people)
+            return {"itinerary_id": itinerary_id, "dropped": plan["dropped"]}
+        if payload.kind == "HOTEL":
+            stays = [l for l in (itinerary_repo.get_itinerary(itinerary_id) or {}).get("legs", []) if l["kind"] == "HOTEL"]
+            if len(stays) == 1:  # keep the check-in time, which already fits the plan
+                return {**update_leg(int(stays[0]["leg_id"]), LegUpdate(
+                    title=payload.title.strip(), est_cost_inr=payload.est_cost_inr, supplier_meta=payload.supplier_meta,
+                )), "dropped": []}
     return itinerary_repo.add_leg_with_participants(
         itinerary_id=itinerary_id,
         poi_id=payload.poi_id,
@@ -22,7 +43,7 @@ def add_leg(itinerary_id: int, payload: LegCreate) -> dict[str, Any]:
         span_end=payload.span_end,
         est_cost_inr=payload.est_cost_inr,
         supplier_meta=payload.supplier_meta,
-        participant_ids=payload.participant_ids,
+        participant_ids=payload.participant_ids or _all_member_ids(itinerary_id),
     )
 
 

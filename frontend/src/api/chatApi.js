@@ -7,8 +7,8 @@ import { apiUrl, clearAuthSession, isValidJwtToken, notifyAuthExpired } from './
 
 export function getChatAuthToken() {
   const tok = localStorage.getItem('yatra_token');
-  if (!tok || tok === 'demo_token' || !isValidJwtToken(tok)) {
-    if (tok && tok !== 'demo_token') clearAuthSession();
+  if (!tok || !isValidJwtToken(tok)) {
+    if (tok) clearAuthSession();
     return null;
   }
   return tok;

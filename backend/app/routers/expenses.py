@@ -19,3 +19,15 @@ def record_expense(payload: ExpenseCreate, user: dict = Depends(get_current_user
     if payload.leg_id is not None:
         trip_service.require_itinerary_member(None, user, leg_id=payload.leg_id, trip_id=payload.trip_id)
     return expense_service.record_expense(payload)
+
+
+@router.put("/{expense_id}")
+def update_expense(expense_id: int, payload: ExpenseCreate, user: dict = Depends(get_current_user)):
+    user_id = trip_service.require_trip_member(payload.trip_id, user)
+    return expense_service.update_expense(expense_id, payload, user_id)
+
+
+@router.delete("/{expense_id}")
+def delete_expense(expense_id: int, user: dict = Depends(get_current_user)):
+    expense_service.delete_expense(expense_id, int(user.get("user_id") or user["sub"]))
+    return {"status": "success"}

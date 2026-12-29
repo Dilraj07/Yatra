@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Calendar, Lock, Plus, RefreshCw, Sparkles } from 'lucide-react';
 import { chatApi, getActiveChatUser, getChatAuthToken } from '../api/chatApi';
 import { openRazorpayCheckout } from '../api/payment';
+import { fmtDateRange, inr } from '../utils/format';
 import { ChatRealtimeClient } from '../api/chatRealtime';
 import ChatWindow from './chat/ChatWindow';
 import ContextDrawer from './chat/ContextDrawer';
@@ -103,7 +104,7 @@ export default function TripChatHub({
 
   function showNotice(msg) {
     setNoticeMsg(msg);
-    setTimeout(() => setNoticeMsg(''), 2800);
+    setTimeout(() => setNoticeMsg(''), 4500);
   }
 
   const loadBootstrap = useCallback(async (preferredConvId = null) => {
@@ -654,7 +655,7 @@ export default function TripChatHub({
         setPlanSnapshot(await chatApi.getTripPlanSnapshot(convDetail.trip_id));
         onRefresh?.(convDetail.trip_id);
       }
-      showNotice('Plan approved by all members.');
+      showNotice('The plan is approved. It can now be paid for.');
     } catch (err) {
       showError(err.message);
     }
@@ -670,7 +671,6 @@ export default function TripChatHub({
       return;
     }
     openRazorpayCheckout({
-      amountInr: totalInr,
       title: `Book Plan v${itin?.version || 1}`,
       description: itin?.summary || linkedTrip?.title || 'Group Trip Booking',
       customerName: activeUser?.full_name || 'Traveler',
@@ -679,15 +679,13 @@ export default function TripChatHub({
       itineraryId: targetItinId,
       conversationId: activeConvId,
       purpose: 'ITINERARY_BOOKING',
-      executeBooking: true,
       onSuccess: async (paymentDetails) => {
         const result = paymentDetails.backend_result;
         if (result?.saga?.rolled_back) {
           const outcome = result.payment?.status === 'REFUNDED' ? 'Payment refunded.' : 'Refund not confirmed.';
-          showError(`Booking rolled back. ${outcome} ${result.saga.failure_reason || ''}`);
+          showError(`The booking did not go through and was undone. ${outcome} ${result.saga.failure_reason || ''}`);
         } else if (result?.saga?.saga?.state === 'CONFIRMED') {
-          const mode = paymentDetails.gateway_mode === 'test' ? 'Razorpay test payment' : 'Payment';
-          showNotice(`${mode} captured. Booking confirmed.`);
+          showNotice(`${inr(paymentDetails.amount_inr)} paid. The whole trip is booked.`);
         } else {
           showError('Payment was received. Booking confirmation is still pending.');
         }
@@ -783,11 +781,7 @@ export default function TripChatHub({
             {linkedTrip ? (
               <>
                 <span className="font-bold truncate max-w-[260px]">{linkedTrip.title}</span>
-                {linkedTrip.travel_window && (
-                  <span className="px-2 py-0.5 rounded-pill bg-white/80 border border-hairline font-medium">
-                    {linkedTrip.travel_window.replace(',', ' to ')}
-                  </span>
-                )}
+                <span>{fmtDateRange(linkedTrip.start_date, linkedTrip.end_date)}</span>
                 <span className="text-black/70 font-medium">
                   {scheduledLegsCount} stops · {openTaskCount} open task{openTaskCount === 1 ? '' : 's'}
                 </span>

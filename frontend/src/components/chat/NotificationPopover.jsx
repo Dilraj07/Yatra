@@ -1,13 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Bell, CheckCheck } from 'lucide-react';
 import { chatApi, getChatAuthToken } from '../../api/chatApi';
+import { dayKey, fmtDay, fmtTime, plainText } from '../../utils/format';
 
-function formatAgo(iso) {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-}
+const formatAgo = (iso) => (dayKey(iso) === dayKey() ? fmtTime(iso) : fmtDay(iso));
 
 export default function NotificationPopover({
   notifications = [],
@@ -64,6 +60,7 @@ export default function NotificationPopover({
         type="button"
         onClick={handleOpen}
         title="Notifications"
+        aria-label={unreadCount ? `Notifications, ${unreadCount} unread` : 'Notifications'}
         className="relative w-9 h-9 rounded-full border border-hairline bg-white hover:bg-surface-soft flex items-center justify-center text-black transition-colors"
       >
         <Bell className="w-4 h-4" />
@@ -75,7 +72,7 @@ export default function NotificationPopover({
       </button>
 
       {open && (
-        <div className="absolute right-0 mt-2 w-80 bg-white border border-hairline rounded-2xl shadow-xl overflow-hidden z-50">
+        <div className="fixed inset-x-3 top-16 sm:absolute sm:inset-x-auto sm:top-auto sm:right-0 sm:mt-2 sm:w-80 bg-white border border-hairline rounded-2xl shadow-xl overflow-hidden z-50">
           <div className="px-4 py-2.5 border-b border-hairline bg-surface-soft flex items-center justify-between">
             <span className="text-xs font-bold text-black">Notifications</span>
             {unreadCount > 0 && (
@@ -115,7 +112,7 @@ export default function NotificationPopover({
                       {formatAgo(n.created_at)}
                     </span>
                   </div>
-                  <p className="text-[11px] text-black/65 mt-0.5 line-clamp-2">{n.body}</p>
+                  <p className="text-[11px] text-black/65 mt-0.5 line-clamp-2">{plainText(n.body)}</p>
                 </button>
               ))
             )}
