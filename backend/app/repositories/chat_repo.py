@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from app.core.db import get_pg_conn
+from app.repositories import trip_repo
 
 
 def _json_dumps(value: Any) -> str:
@@ -340,14 +341,8 @@ def add_member(conversation_id: int, user_id: int, role: str, actor_user_id: int
                 (conversation_id, user_id, role, can_manage, can_agent),
             )
             member = cur.fetchone()
-            if conv and conv["kind"] == "TRIP_GROUP" and conv["trip_id"]:
-                cur.execute("SELECT home_city FROM app_user WHERE user_id = %s", (user_id,))
-                u = cur.fetchone()
-                cur.execute(
-                    "INSERT INTO trip_member (trip_id, user_id, role, budget_ceiling, joining_city) "
-                    "VALUES (%s, %s, 'MEMBER', 25000.00, %s) ON CONFLICT DO NOTHING",
-                    (conv["trip_id"], user_id, (u or {}).get("home_city") or "Bengaluru"),
-                )
+            if conv and conv["trip_id"]:
+                trip_repo.join_from_chat(cur, conv["trip_id"], user_id)
             cur.execute("SELECT full_name FROM app_user WHERE user_id = %s", (user_id,))
             target = cur.fetchone()
             cur.execute(
@@ -430,8 +425,8 @@ def remove_member(conversation_id: int, target_user_id: int, actor_user_id: int)
             cur.execute("SELECT full_name FROM app_user WHERE user_id = %s", (target_user_id,))
             target = cur.fetchone()
             cur.execute("DELETE FROM chat_member WHERE conversation_id = %s AND user_id = %s", (conversation_id, target_user_id))
-            if conv and conv["kind"] == "TRIP_GROUP" and conv["trip_id"]:
-                cur.execute("DELETE FROM trip_member WHERE trip_id = %s AND user_id = %s", (conv["trip_id"], target_user_id))
+            if conv and conv["trip_id"]:
+                trip_repo.leave_trip(cur, conv["trip_id"], target_user_id)
             event_type = "MEMBER_LEFT" if int(actor_user_id) == int(target_user_id) else "MEMBER_REMOVED"
             cur.execute(
                 "INSERT INTO chat_membership_event (conversation_id, actor_user_id, target_user_id, event_type, details) "
@@ -617,11 +612,8 @@ def respond_invitation(invitation_id: int, user_id: int, action: str, *, invite_
                 )
                 cur.execute("SELECT trip_id, kind FROM chat_conversation WHERE conversation_id = %s", (inv["conversation_id"],))
                 conv = cur.fetchone()
-                if conv and conv.get("trip_id") and conv.get("kind") == "TRIP_GROUP":
-                    cur.execute(
-                        "INSERT INTO trip_member (trip_id, user_id, role) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
-                        (conv["trip_id"], user_id, "MEMBER"),
-                    )
+                if conv and conv.get("trip_id"):
+                    trip_repo.join_from_chat(cur, conv["trip_id"], user_id)
             conn.commit()
             return updated
 

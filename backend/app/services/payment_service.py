@@ -2,10 +2,11 @@ import hashlib
 import hmac
 import logging
 import uuid
-from decimal import Decimal, ROUND_HALF_UP
-from typing import Any, Optional
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
+from typing import Any
 
 import httpx
+import psycopg
 
 from app.core.config import settings
 from app.core.exceptions import ConflictError, DomainError, NotFoundError
@@ -127,42 +128,96 @@ def _broadcast_trip_chat_payment(
         logger.warning("Payment chat notification skipped: %s", exc)
 
 
+def booking_shares(
+    total_inr: float, member_ids: list[int], payments: list[dict[str, Any]], itinerary_id: int
+) -> dict[str, Any]:
+    """Who still owes what towards a plan. An equal split, with odd paise on the first member."""
+    total = Decimal(str(total_inr)).quantize(Decimal("0.01"))
+    base = (total / max(1, len(member_ids))).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+    share = {uid: base for uid in member_ids}
+    if member_ids:
+        share[member_ids[0]] += total - base * len(member_ids)
+
+    booking_payments = [
+        p for p in payments
+        if p["status"] == "CAPTURED" and p.get("itinerary_id") == itinerary_id
+        and p["purpose"] in saga_engine.BOOKING_PURPOSES
+    ]
+    own_paid: dict[int, Decimal] = {uid: Decimal(0) for uid in member_ids}
+    covered_by_group_payment = False
+    for p in booking_payments:
+        if p["purpose"] == "PER_MEMBER_SHARE":
+            own_paid[int(p["user_id"])] = own_paid.get(int(p["user_id"]), Decimal(0)) + Decimal(str(p["amount_inr"]))
+        else:
+            covered_by_group_payment = True
+    paid = sum((Decimal(str(p["amount_inr"])) for p in booking_payments), Decimal(0))
+    remaining = max(Decimal(0), total - paid)
+    due = {
+        uid: Decimal(0) if covered_by_group_payment else min(remaining, max(Decimal(0), share[uid] - own_paid[uid]))
+        for uid in member_ids
+    }
+    return {"total": total, "paid": paid, "remaining": remaining, "share": share, "due": due}
+
+
+def _settlement_amount(actor_user_id: int, payload: PaymentOrderCreate, members: list[dict[str, Any]]) -> Decimal:
+    if not payload.payee_user_id:
+        raise DomainError("payee_user_id is required for expense settlement payments.")
+    if not any(int(m["user_id"]) == int(payload.payee_user_id) for m in members):
+        raise DomainError("Payee must be a member of the trip.")
+    # The signed-in user is recorded as the payer, so they must be the one who owes.
+    net = {
+        int(b["user_id"]): Decimal(str(b["net_balance_inr"]))
+        for b in expense_service.get_trip_finances(payload.trip_id)["balances"]
+    }
+    limit = min(-net.get(int(actor_user_id), Decimal(0)), net.get(int(payload.payee_user_id), Decimal(0)))
+    if limit <= 0:
+        raise DomainError("Only the person who owes can settle, by paying someone who is owed.")
+    amount = Decimal(str(payload.amount_inr)) if payload.amount_inr is not None else limit
+    if amount > limit:
+        raise DomainError(f"You only owe INR {limit:,.2f} here.")
+    return amount
+
+
+def _booking_amount(actor_user_id: int, payload: PaymentOrderCreate, members: list[dict[str, Any]]) -> Decimal:
+    if not payload.itinerary_id:
+        raise DomainError("Choose the plan this payment is for.")
+    itin = itinerary_repo.get_itinerary(payload.itinerary_id)
+    if not itin or int(itin["trip_id"]) != int(payload.trip_id):
+        raise NotFoundError(f"Itinerary {payload.itinerary_id} not found for trip {payload.trip_id}")
+    if itin["status"] == "CONFIRMED":
+        raise ConflictError("This plan is already booked and paid for.")
+    if itin["status"] != "APPROVED":
+        raise ConflictError("The group must approve this plan before anyone pays for it.")
+    legs = itin.get("legs") or []
+    saga_engine.check_booking_capacity(legs, len(members))
+    split = booking_shares(
+        sum(float(l.get("est_cost_inr") or 0) for l in legs),
+        [int(m["user_id"]) for m in members],
+        payment_repo.list_trip_payments(payload.trip_id),
+        int(itin["itinerary_id"]),
+    )
+    if split["remaining"] <= 0:
+        raise ConflictError("This plan is already fully paid.")
+    if payload.purpose == "ITINERARY_BOOKING":
+        return split["remaining"]
+    due = split["due"].get(int(actor_user_id), Decimal(0))
+    if due <= 0:
+        raise ConflictError("You have already paid your share.")
+    return due
+
+
 def create_checkout_order(actor_user_id: int, payload: PaymentOrderCreate) -> dict[str, Any]:
     trip, members = _require_trip_member(payload.trip_id, actor_user_id)
-    member_count = max(1, len(members))
     if payload.conversation_id:
         conversation = chat_repo.get_conversation(payload.conversation_id)
         if not conversation or conversation.get("trip_id") != payload.trip_id or not chat_repo.get_member(payload.conversation_id, actor_user_id):
             raise DomainError("Checkout must start in a conversation you belong to for this trip.")
 
-    itin = None
-    amount_inr = payload.amount_inr
-    if payload.itinerary_id:
-        itin = itinerary_repo.get_itinerary(payload.itinerary_id)
-        if not itin or int(itin["trip_id"]) != int(payload.trip_id):
-            raise NotFoundError(f"Itinerary {payload.itinerary_id} not found for trip {payload.trip_id}")
-        if payload.purpose == "ITINERARY_BOOKING" and itin["status"] != "APPROVED":
-            raise ConflictError(
-                f"Itinerary #{payload.itinerary_id} is '{itin['status']}'. All group members must approve the plan before booking payment."
-            )
-        if payload.purpose == "ITINERARY_BOOKING":
-            saga_engine.check_booking_capacity(itin.get("legs") or [], member_count)
-        if amount_inr is None:
-            legs = itin.get("legs") or []
-            total = sum(float(l.get("est_cost_inr") or 0) for l in legs)
-            if payload.purpose == "PER_MEMBER_SHARE":
-                amount_inr = round(total / member_count, 2)
-            else:
-                amount_inr = round(total, 2)
-
-    if amount_inr is None or float(amount_inr) <= 0:
-        raise DomainError("Payment amount must be greater than zero.")
-
     if payload.purpose == "EXPENSE_SETTLEMENT":
-        if not payload.payee_user_id:
-            raise DomainError("payee_user_id is required for expense settlement payments.")
-        if not any(int(m["user_id"]) == int(payload.payee_user_id) for m in members):
-            raise DomainError("Payee must be a member of the trip.")
+        amount_inr = _settlement_amount(actor_user_id, payload, members)
+    else:
+        # The amount always comes from the plan, never from the browser.
+        amount_inr = _booking_amount(actor_user_id, payload, members)
 
     amount_inr = float(Decimal(str(amount_inr)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
     amount_paise = int(round(amount_inr * 100))
@@ -221,6 +276,55 @@ def create_checkout_order(actor_user_id: int, payload: PaymentOrderCreate) -> di
     }
 
 
+def _book_paid_plan(itinerary_id: int, payer_user_id: int) -> dict[str, Any] | None:
+    """Book a fully paid plan. The money is already captured, so a refusal is reported, never raised.
+
+    Returns None when another member's payment, captured at the same moment, is already booking it.
+    """
+    try:
+        return saga_engine.execute_booking_saga(itinerary_id=itinerary_id, payer_user_id=payer_user_id)
+    except DomainError as exc:
+        if saga_engine.has_active_booking(itinerary_id):
+            return None
+        return {"saga": None, "rolled_back": True, "failure_reason": exc.message}
+    except psycopg.Error:
+        logger.exception("Booking failed for itinerary %s", itinerary_id)
+        return {"saga": None, "rolled_back": True, "failure_reason": "The booking could not be saved."}
+
+
+def _announce_booking_payment(
+    payment: dict[str, Any],
+    actor_user_id: int,
+    purpose: str,
+    split: dict[str, Any],
+    saga_res: dict[str, Any] | None,
+    meta: dict[str, Any],
+) -> None:
+    paid = f"INR {float(payment['amount_inr']):,.2f}"
+    if saga_res and saga_res["rolled_back"]:
+        refunded = payment["status"] == "REFUNDED"
+        title = "Booking Rolled Back & Refunded" if refunded else "Booking Rolled Back"
+        kept = "refunded" if refunded else "kept as credit for another try" if purpose == "PER_MEMBER_SHARE" else "still captured, refund not confirmed"
+        lines = [f"Amount: {paid} {kept}", f"Reason: {saga_res['failure_reason']}"]
+    elif saga_res:
+        title = "Payment & Booking Confirmed"
+        lines = [
+            f"Paid: {paid} via {payment.get('payment_method') or 'Razorpay'}",
+            f"Ref: {payment.get('razorpay_payment_id')} | Booking #{saga_res['saga']['saga_id']}",
+            f"Payment mode: {meta.get('gateway_mode', 'local')} · Flight and hotel reservations simulated",
+        ]
+    else:
+        title = "Share Paid" if purpose == "PER_MEMBER_SHARE" else "Payment Received"
+        lines = [
+            f"{payment.get('payer_name') or 'A member'} paid {paid}",
+            f"Still to pay before booking: INR {float(split['remaining']):,.2f}",
+        ]
+    _broadcast_trip_chat_payment(
+        trip_id=int(payment["trip_id"]), actor_user_id=actor_user_id, title=title, lines=lines,
+        payment=payment, saga_res=saga_res if saga_res and saga_res["saga"] else None,
+    )
+
+
 def _finalize_captured_payment(
     captured: dict[str, Any],
     actor_user_id: int,
@@ -232,56 +336,40 @@ def _finalize_captured_payment(
     purpose = captured.get("purpose") or "ITINERARY_BOOKING"
     meta = captured.get("metadata_json") or {}
 
-    if purpose == "ITINERARY_BOOKING" and execute_booking and captured.get("itinerary_id"):
-        saga_res = saga_engine.execute_booking_saga(
-            itinerary_id=int(captured["itinerary_id"]),
-            payer_user_id=int(captured["user_id"]),
-            existing_payment_id=int(captured["payment_id"]),
+    if purpose in saga_engine.BOOKING_PURPOSES and captured.get("itinerary_id"):
+        itinerary_id = int(captured["itinerary_id"])
+        detail = trip_repo.get_trip_detail(trip_id) or {}
+        itin = itinerary_repo.get_itinerary(itinerary_id) or {}
+        member_ids = [int(m["user_id"]) for m in detail.get("members") or []]
+        total = sum(float(l.get("est_cost_inr") or 0) for l in itin.get("legs") or [])
+        payments = payment_repo.list_trip_payments(trip_id)
+        # What each member owed just before this payment, so nobody is charged for a share they already paid.
+        before = booking_shares(
+            total, member_ids, [p for p in payments if p["payment_id"] != captured["payment_id"]], itinerary_id
         )
-        captured = payment_repo.get_payment(int(captured["payment_id"])) or captured
-        if saga_res.get("rolled_back"):
-            if captured.get("status") == "CAPTURED":
-                try:
-                    rf_res = refund_payment(
-                        int(captured["payment_id"]),
-                        actor_user_id,
-                        f"Booking rollback: {saga_res.get('failure_reason') or 'Supplier failure'}",
-                    )
-                    captured = rf_res["payment"]
-                except DomainError as exc:
-                    saga_res["refund_error"] = exc.message
-            refunded = captured.get("status") == "REFUNDED"
-            _broadcast_trip_chat_payment(
-                trip_id=trip_id,
-                actor_user_id=actor_user_id,
-                title="Booking Rolled Back & Refunded" if refunded else "Booking Rolled Back · Refund Unconfirmed",
-                lines=[
-                    f"Amount: INR {float(captured['amount_inr']):,.2f}" + (" refunded" if refunded else " still captured"),
-                    f"Reason: {saga_res.get('failure_reason') or 'Supplier failure'}",
-                ],
-                payment=captured,
-                saga_res=saga_res,
-            )
+        after = booking_shares(total, member_ids, payments, itinerary_id)
+        if purpose == "ITINERARY_BOOKING" and (itin.get("status") != "APPROVED" or before["remaining"] <= 0):
+            # Someone else booked first, or the plan changed while this checkout was open.
+            captured = _refund_one(captured, "The plan was already paid for or changed during checkout.")
+            saga_res = {"saga": None, "rolled_back": True, "failure_reason": "This plan was already booked or changed while you were paying."}
         else:
-            _broadcast_trip_chat_payment(
-                trip_id=trip_id,
-                actor_user_id=actor_user_id,
-                title="Payment & Booking Confirmed",
-                lines=[
-                    f"Paid: INR {float(captured['amount_inr']):,.2f} via {captured.get('payment_method', 'Razorpay')}",
-                    f"Ref: {captured.get('razorpay_payment_id')} | Booking #{saga_res['saga']['saga_id']}",
-                    f"Payment mode: {meta.get('gateway_mode', 'local')} · Flight and hotel reservations simulated",
-                ],
-                payment=captured,
-                saga_res=saga_res,
-            )
+            expense_res = expense_service.record_payment_expense(captured, purpose, before["due"])
+            if after["remaining"] <= 0 and execute_booking:
+                saga_res = _book_paid_plan(itinerary_id, int(captured["user_id"]))
+                if purpose == "ITINERARY_BOOKING" and saga_res and saga_res["rolled_back"]:
+                    try:
+                        captured = _refund_one(captured, f"Booking rollback: {saga_res['failure_reason']}")
+                    except DomainError as exc:
+                        saga_res["refund_error"] = exc.message
+        captured = payment_repo.get_payment(int(captured["payment_id"])) or captured
+        _announce_booking_payment(captured, actor_user_id, purpose, after, saga_res, meta)
     elif purpose == "EXPENSE_SETTLEMENT" and meta.get("payee_user_id"):
         payee_id = int(meta["payee_user_id"])
         expense_res = expense_service.record_expense(
             ExpenseCreate(
                 trip_id=trip_id,
                 payer_id=int(captured["user_id"]),
-                description=f"Settlement payment ({captured['razorpay_payment_id']})",
+                description=f"Settlement payment ({captured['razorpay_payment_id']})",  # matched on refund
                 amount=float(captured["amount_inr"]),
                 currency="INR",
                 fx_to_inr=1.0,
@@ -320,7 +408,7 @@ def verify_and_capture(actor_user_id: int, payload: PaymentVerifyRequest) -> dic
 
     if payment["status"] == "CAPTURED":
         raise ConflictError("Payment order has already been captured.")
-    if payment["status"] in ("REFUNDED", "FAILED"):
+    if payment["status"] == "REFUNDED":
         raise ConflictError(f"Cannot capture payment in '{payment['status']}' state.")
 
     sandbox = bool((payment.get("metadata_json") or {}).get("sandbox_mode"))
@@ -369,7 +457,7 @@ def handle_razorpay_webhook(raw_body: bytes, signature: str, event_payload: dict
     if event in ("payment.captured", "order.paid"):
         if payment["status"] == "CAPTURED":
             return {"status": "already_captured", "payment_id": payment["payment_id"]}
-        if payment["status"] in ("REFUNDED", "FAILED"):
+        if payment["status"] == "REFUNDED":
             return {"status": "ignored", "reason": f"status_{payment['status']}"}
         captured = payment_repo.capture_payment_atomic(
             payment_id=int(payment["payment_id"]),
@@ -396,6 +484,8 @@ def mark_order_failed(actor_user_id: int, payload: PaymentFailRequest) -> dict[s
     if not payment:
         raise NotFoundError("Payment order not found")
     _require_trip_member(int(payment["trip_id"]), actor_user_id)
+    if int(payment["user_id"]) != int(actor_user_id):
+        raise DomainError("Only the person paying can cancel this checkout.", status_code=403)
     updated = payment_repo.mark_payment_failed(int(payment["payment_id"]), payload.reason)
     return {"payment": updated or payment}
 
@@ -412,6 +502,43 @@ def refund_payment(payment_id: int, actor_user_id: int, reason: str = "") -> dic
     if payment["status"] != "CAPTURED":
         raise ConflictError(f"Only CAPTURED payments can be refunded (current: {payment['status']}).")
 
+    itin = itinerary_repo.get_itinerary(int(payment["itinerary_id"])) if payment.get("itinerary_id") else None
+    funds_booking = bool(
+        itin and itin["status"] == "CONFIRMED" and payment.get("purpose") in saga_engine.BOOKING_PURPOSES
+    )
+    others = []
+    if funds_booking:
+        others = [
+            p for p in payment_repo.list_trip_payments(int(payment["trip_id"]))
+            if p["status"] == "CAPTURED" and p["payment_id"] != payment["payment_id"]
+            and p.get("itinerary_id") == payment["itinerary_id"] and p["purpose"] in saga_engine.BOOKING_PURPOSES
+        ]
+        if others and not is_organizer:
+            raise DomainError("This payment is part of the group's booking. Ask the organizer to cancel the booking.")
+
+    refunded = _refund_one(payment, reason)
+    result: dict[str, Any] = {
+        "payment": refunded, "refund": {"refund_id": (refunded.get("metadata_json") or {}).get("refund_id")},
+        "booking_cancelled": False, "also_refunded": 0, "refund_errors": [],
+    }
+    if funds_booking:
+        saga_engine.cancel_confirmed_booking(int(payment["itinerary_id"]), reason or "Payment refunded")
+        result["booking_cancelled"] = True
+        for other in others:
+            try:
+                _refund_one(other, reason or "Booking cancelled")
+                result["also_refunded"] += 1
+            except DomainError as exc:
+                result["refund_errors"].append(f"Payment #{other['payment_id']}: {exc.message}")
+        _broadcast_trip_chat_payment(
+            trip_id=int(payment["trip_id"]), actor_user_id=actor_user_id, title="Booking Cancelled & Refunded",
+            lines=[f"Refunded {1 + result['also_refunded']} payment(s). The plan is back to approved."],
+            payment=refunded,
+        )
+    return result
+
+
+def _refund_one(payment: dict[str, Any], reason: str) -> dict[str, Any]:
     require_gateway = (payment.get("metadata_json") or {}).get("sandbox_mode") is False
     try:
         rf = refund_payment_razorpay(
@@ -425,10 +552,11 @@ def refund_payment(payment_id: int, actor_user_id: int, reason: str = "") -> dic
         raise DomainError("Razorpay did not confirm the refund. Check the payment in Razorpay before retrying.", status_code=502) from exc
     if require_gateway and rf.get("status") != "processed":
         raise ConflictError("Razorpay has not processed the refund. Check the payment before retrying.")
-    updated = payment_repo.mark_payment_refunded(payment_id, rf["refund_id"], reason)
+    updated = payment_repo.mark_payment_refunded(int(payment["payment_id"]), rf["refund_id"], reason)
     if not updated:
         raise ConflictError("Payment could not be refunded.")
-    return {"payment": updated, "refund": rf}
+    expense_service.remove_payment_expense(payment)
+    return updated
 
 
 def get_trip_payment_summary(trip_id: int) -> dict[str, Any]:
@@ -442,26 +570,21 @@ def get_trip_payment_summary(trip_id: int) -> dict[str, Any]:
     total_captured = round(sum(float(p["amount_inr"]) for p in payments if p["status"] == "CAPTURED"), 2)
     total_refunded = round(sum(float(p["amount_inr"]) for p in payments if p["status"] == "REFUNDED"), 2)
 
-    itins = itinerary_repo.list_trip_itineraries(trip_id)
-    active_itin = next((i for i in itins if i.get("status") in ("CONFIRMED", "APPROVED")), None) or (itins[0] if itins else None)
-    itinerary_total = round(sum(float(l.get("est_cost_inr") or 0) for l in (active_itin.get("legs") or [])), 2) if active_itin else 0.0
-    per_member_share = round(itinerary_total / member_count, 2) if itinerary_total > 0 else 0.0
-
+    active_itin = itinerary_repo.pick_active_itinerary(itinerary_repo.list_trip_itineraries(trip_id))
+    itinerary_total = round(sum(float(l.get("est_cost_inr") or 0) for l in active_itin["legs"]), 2) if active_itin else 0.0
+    split = booking_shares(
+        itinerary_total, [int(m["user_id"]) for m in members], payments,
+        int(active_itin["itinerary_id"]) if active_itin else 0,
+    )
     paid_by_user: dict[int, float] = {}
     for p in payments:
-        if p["status"] == "CAPTURED":
+        if (
+            active_itin and p["status"] == "CAPTURED" and p.get("itinerary_id") == active_itin["itinerary_id"]
+            and p["purpose"] in saga_engine.BOOKING_PURPOSES
+        ):
             uid = int(p["user_id"])
             paid_by_user[uid] = round(paid_by_user.get(uid, 0.0) + float(p["amount_inr"]), 2)
 
-    member_breakdown = [
-        {
-            "user_id": int(m["user_id"]),
-            "full_name": m["full_name"],
-            "share_inr": per_member_share,
-            "paid_inr": paid_by_user.get(int(m["user_id"]), 0.0),
-        }
-        for m in members
-    ]
     return {
         "trip_id": trip_id,
         "payments": payments,
@@ -470,7 +593,17 @@ def get_trip_payment_summary(trip_id: int) -> dict[str, Any]:
         "itinerary_id": active_itin["itinerary_id"] if active_itin else None,
         "itinerary_status": active_itin["status"] if active_itin else "NONE",
         "itinerary_total_inr": itinerary_total,
-        "per_member_share_inr": per_member_share,
-        "outstanding_inr": max(0.0, round(itinerary_total - total_captured, 2)),
-        "member_breakdown": member_breakdown,
+        "per_member_share_inr": round(itinerary_total / member_count, 2),
+        "paid_towards_plan_inr": float(split["paid"]),
+        "outstanding_inr": float(split["remaining"]),
+        "member_breakdown": [
+            {
+                "user_id": int(m["user_id"]),
+                "full_name": m["full_name"],
+                "share_inr": float(split["share"][int(m["user_id"])]),
+                "paid_inr": paid_by_user.get(int(m["user_id"]), 0.0),
+                "due_inr": float(split["due"][int(m["user_id"])]),
+            }
+            for m in members
+        ],
     }

@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import os
 import smtplib
 import uuid
 from pathlib import Path
@@ -20,10 +19,9 @@ from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.core.config import settings
-from app.core.db import get_pg_conn
 from app.core.exceptions import ConflictError, DomainError, NotFoundError
 from app.core.security import decode_access_token, get_current_user
-from app.repositories import chat_plan_repo, chat_repo, chat_task_repo, itinerary_repo, user_repo
+from app.repositories import chat_plan_repo, chat_repo, chat_task_repo, user_repo
 from app.schemas.chat import (
     AgentConfigUpdate,
     ChatAnalyzeRequest,
@@ -80,92 +78,6 @@ def _require_conversation(conversation_id: int) -> dict[str, Any]:
 def _broadcast_members(conversation_id: int, event_type: str, payload: dict[str, Any]) -> None:
     member_ids = chat_repo.get_member_user_ids(conversation_id)
     realtime_manager.broadcast_to_users_sync(member_ids, event_type, payload)
-
-
-def _generate_agent_monitoring_response(trip_id: int, user_text: str, sender_name: str) -> Optional[str]:
-    """
-    Backwards-compatible active copilot helper tested by test_all_features.py and legacy /trip routes.
-    Queries PostgreSQL itineraries and trip budgets instead of MongoDB.
-    """
-    lower = (user_text or "").lower()
-    triggers = (
-        "@copilot",
-        "@agent",
-        "agent",
-        "budget",
-        "cost",
-        "ticket",
-        "asi",
-        "monument",
-        "heritage",
-        "hampi",
-        "plan",
-        "itinerary",
-        "schedule",
-        "task",
-        "assign",
-        "book",
-        "hotel",
-        "flight",
-        "split",
-        "expense",
-        "cancel",
-        "reschedule",
-        "approve",
-        "summary",
-        "summarize",
-        "?",
-    )
-    if not any(tok in lower for tok in triggers):
-        return None
-
-    try:
-        itins = itinerary_repo.list_trip_itineraries(trip_id)
-    except Exception:
-        itins = []
-
-    active = itins[0] if itins else None
-    leg_count = len(active.get("legs") or []) if active else 0
-    lines = ["**Yatra Copilot Active Monitor**"]
-
-    if any(k in lower for k in ("budget", "cost", "price", "ceiling")):
-        ceilings: list[float] = []
-        try:
-            with get_pg_conn() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT budget_ceiling FROM trip_member WHERE trip_id = %s AND budget_ceiling IS NOT NULL",
-                        (trip_id,),
-                    )
-                    ceilings = [float(r["budget_ceiling"]) for r in cur.fetchall()]
-        except Exception:
-            pass
-        if ceilings:
-            lines.append(
-                f"- Group **budget** ceiling for Trip #{trip_id}: INR {min(ceilings):,.0f} to INR {max(ceilings):,.0f} per person across {len(ceilings)} members."
-            )
-        else:
-            lines.append(f"- Noted **budget** question from **{sender_name}** for Trip #{trip_id}.")
-    elif any(k in lower for k in ("ticket", "asi", "monument", "heritage", "hampi", "slot")):
-        lines.append(
-            f"- Heritage & Monument **ticket** check requested by **{sender_name}**: open Heritage Tickets (or ask to schedule a timed slot) for Trip #{trip_id}."
-        )
-    elif any(k in lower for k in ("assign", "task", "schedule", "plan", "book", "reschedule", "cancel")):
-        lines.append(
-            f"- Detected operational action request from **{sender_name}**: prepared structured task proposal for Trip #{trip_id}."
-        )
-    elif any(k in lower for k in ("summary", "summarize")):
-        lines.append(f"- Active monitor ready for Trip #{trip_id} ({leg_count} scheduled itinerary legs).")
-    else:
-        lines.append(f"- Noted message from **{sender_name}** in Trip #{trip_id} context.")
-
-    if active:
-        lines.append(
-            f"- Current Itinerary **#{active['itinerary_id']}** ({active['status']}): {leg_count} legs synced in PostgreSQL."
-        )
-    else:
-        lines.append(f"- No active itinerary legs yet for Trip #{trip_id}. Open Itinerary Planner or confirm a scheduled task to add one.")
-    return "\n".join(lines)
 
 
 def _send_and_process_message(

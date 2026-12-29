@@ -123,7 +123,7 @@ export default function LatexText({ text, className = '' }) {
           <div key={idx} className="whitespace-pre-wrap">
             {lines.map((line, lIdx) => (
               <React.Fragment key={lIdx}>
-                {renderTextSegment(line, `p-${idx}-${lIdx}`)}
+                {renderTextSegment(line.replace(/^\s*[-*] /, '• '), `p-${idx}-${lIdx}`)}
                 {lIdx < lines.length - 1 && <br />}
               </React.Fragment>
             ))}

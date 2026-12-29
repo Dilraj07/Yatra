@@ -1,15 +1,18 @@
-import json
+"""Copilot's trip-planning side of group chat.
+
+A message is routed to one intent (by the model, or by rules when no model is reachable). The route is only a
+suggestion: dates, seat counts, places and plan items are checked against the message and the database before
+anything is said or done. Changes to a plan are proposed as a card that a person has to confirm.
+"""
 import logging
-import os
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta
 from typing import Any, Optional
 
-import httpx
 import psycopg
 
-from app.core.config import settings
 from app.core.exceptions import ConflictError, DomainError, NotFoundError
+from app.core.timeutil import IST, at_ist, fmt_day, fmt_when, ist_today, parse_clock, parse_day
 from app.repositories import (
     chat_plan_repo,
     chat_repo,
@@ -19,369 +22,269 @@ from app.repositories import (
     trip_repo,
     voting_repo,
 )
-from app.services import ai_planner, chat_permission_service
+from app.services import ai_planner, chat_permission_service, llm, places, weather
 
 logger = logging.getLogger("yatra.chat_plan_agent")
+
+INTENTS = (
+    "DRAFT_PLAN", "ADD_SPOT", "REMOVE_SPOT", "RESCHEDULE_SPOT", "CHANGE_TRANSPORT", "HOLD_TICKETS", "RELEASE_TICKETS",
+    "UPDATE_DETAILS", "START_APPROVAL", "CAST_VOTE", "FINALIZE_APPROVAL", "PLAN_STATUS", "WEATHER", "OTHER",
+)
 
 
 def _strip_emojis(text: str) -> str:
     return re.sub(r"[\U00010000-\U0010ffff\u2600-\u27BF]", "", text or "").strip()
 
 
-def _fmt_dt(val: Any) -> str:
-    if not val:
-        return "TBD"
-    if isinstance(val, str):
-        try:
-            val = datetime.fromisoformat(val.replace("Z", "+00:00"))
-        except Exception:
-            return val[:16]
-    if isinstance(val, datetime):
-        return val.strftime("%d %b %H:%M")
-    return str(val)[:16]
-
-
-def _parse_iso_dt(val: Optional[str]) -> Optional[datetime]:
+def _parse_iso_dt(val: Any) -> Optional[datetime]:
     if not val:
         return None
     try:
-        dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt
-    except Exception:
+        dt = datetime.fromisoformat(str(val).replace("Z", "+00:00"))
+    except ValueError:
         return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=IST)
 
 
-def _parse_time_hint(text: str, base_dt: datetime | None = None) -> tuple[Optional[datetime], Optional[datetime]]:
+def _inr(value: Any) -> str:
+    return f"INR {float(value or 0):,.0f}"
+
+
+# ---------------------------------------------------------------------------
+# Reading a message
+# ---------------------------------------------------------------------------
+
+
+def _find_clock(text: str) -> Optional[time]:
+    """A time of day that is written as one: 4 pm, 16:30. A bare number is not a time."""
     lower = text.lower()
-    m = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b", lower)
-    if not m:
-        return None, None
-    hour = int(m.group(1))
-    minute = int(m.group(2) or 0)
-    ampm = m.group(3)
-    if ampm == "pm" and hour < 12:
-        hour += 12
-    elif ampm == "am" and hour == 12:
-        hour = 0
-    if hour > 23 or minute > 59:
-        return None, None
-    ref = base_dt or (datetime.now(timezone.utc) + timedelta(days=1))
-    start = ref.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    return start, start + timedelta(hours=2)
+    m = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", lower)
+    if m and 1 <= int(m[1]) <= 12 and int(m[2] or 0) < 60:
+        return time(int(m[1]) % 12 + (12 if m[3] == "pm" else 0), int(m[2] or 0))
+    m = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", lower)
+    if m:
+        return time(int(m[1]), int(m[2]))
+    return time(12, 0) if re.search(r"\bnoon\b", lower) else None
+
+
+def _find_seats(text: str) -> Optional[int]:
+    m = re.search(r"\b(\d{1,4})\s*(?:tickets?|seats?|pass(?:es)?|people|persons?)\b", text.lower())
+    return int(m[1]) if m and int(m[1]) > 0 else None
+
+
+def _find_relative_day(text: str, today: date) -> Optional[date]:
+    lower = text.lower()
+    if re.search(r"\bday after tomorrow\b", lower):
+        return today + timedelta(days=2)
+    if re.search(r"\btomorrow\b", lower):
+        return today + timedelta(days=1)
+    return today if re.search(r"\b(?:today|tonight)\b", lower) else None
+
+
+def _find_day(text: str, snapshot: dict[str, Any]) -> Optional[date]:
+    """A calendar date, 'day 2' of the trip, or a weekday inside the trip."""
+    exact = ai_planner.parse_prompt_date(text) or _find_relative_day(text, ist_today())
+    if exact:
+        return exact
+    trip = snapshot.get("trip") or {}
+    start, end = trip.get("start_date"), trip.get("end_date")
+    if not start or not end:
+        return None
+    m = re.search(r"\bday\s+(\d{1,2})\b", text.lower())
+    if m and 1 <= int(m[1]) <= (end - start).days + 1:
+        return start + timedelta(days=int(m[1]) - 1)
+    for n in range((end - start).days + 1):
+        day = start + timedelta(days=n)
+        if re.search(rf"\b(?:{day:%A}|{day:%a})\b", text, re.I):
+            return day
+    return None
+
+
+_NOT_A_NAME = {
+    "remove", "delete", "drop", "move", "shift", "reschedule", "spot", "plan", "from", "the", "this", "copilot", "agent", "leg", "trip",
+    "please", "to", "at", "on", "for", "and", "our", "my", "in", "a", "an", "of", "it", "visit", "ticket", "tickets", "seat", "seats", "hold",
+    "book", "reserve", "add", "include", "pass", "passes", "entry", "slot", "itinerary", "release", "cancel", "jan", "feb", "am", "pm",
+}
+
+
+def _name_words(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z]{2,}", (text or "").lower()) if w not in _NOT_A_NAME}
+
+
+_KIND_WORDS = (
+    (r"\b(?:flight|plane)s?\b", ("FLIGHT",)),
+    (r"\b(?:hotel|stay|resort)\b", ("HOTEL",)),
+    (r"\b(?:train|car|cab|bus|transfer|taxi)s?\b", ("TRANSFER",)),
+)
 
 
 def _match_leg(text: str, legs: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
-    if not legs:
-        return None
-    lower = text.lower()
-    # Direct leg number / seq reference (handles "leg 12", "leg #12", "#12")
-    m_seq = re.search(r"(?:\bleg\s*#?|\bstep\s*#?|#)\s*(\d+)\b", lower)
-    if m_seq:
-        num = int(m_seq.group(1))
-        for l in legs:
-            if int(l.get("leg_id") or 0) == num or int(l.get("seq") or 0) == num:
-                return l
-
-    # Keyword match on kind or title tokens
-    kind_hints = {
-        "flight": "FLIGHT",
-        "hotel": "HOTEL",
-        "stay": "HOTEL",
-        "resort": "HOTEL",
-        "train": "TRANSFER",
-        "car": "TRANSFER",
-        "cab": "TRANSFER",
-        "bus": "TRANSFER",
-        "transfer": "TRANSFER",
-    }
-    for kw, kind in kind_hints.items():
-        if kw in lower:
-            match = next((l for l in legs if l.get("kind") == kind), None)
-            if match:
-                return match
-
-    best: tuple[int, Optional[dict[str, Any]]] = (0, None)
-    tokens = [t for t in re.findall(r"[a-z0-9]{3,}", lower) if t not in {"remove", "delete", "drop", "move", "shift", "reschedule", "spot", "plan", "from", "the", "this", "copilot", "agent"}]
-    for l in legs:
-        title_l = str(l.get("title") or "").lower()
-        score = sum(1 for t in tokens if t in title_l)
-        if score > best[0]:
-            best = (score, l)
-    return best[1]
+    """The plan item a message names: by number, by name, else by type when there is only one of that type."""
+    lower = (text or "").lower()
+    m = re.search(r"(?:\b(?:leg|step|item)\s*#?\s*|#)(\d+)\b", lower)
+    if m:
+        num = int(m[1])
+        return next((l for l in legs if int(l["leg_id"]) == num), None) or next((l for l in legs if int(l["seq"]) == num), None)
+    wanted = _name_words(lower)
+    scored = sorted(((len(wanted & _name_words(l["title"])), l) for l in legs), key=lambda x: -x[0])
+    if scored and scored[0][0] and (len(scored) == 1 or scored[0][0] > scored[1][0]):
+        return scored[0][1]
+    for pattern, kinds in _KIND_WORDS:
+        if re.search(pattern, lower):
+            same = [l for l in legs if l["kind"] in kinds]
+            return same[0] if len(same) == 1 else None
+    return None
 
 
 def _match_hold(text: str, holds: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
     active = [h for h in holds if h.get("state") == "HELD"]
-    if not active:
-        return None
-    lower = text.lower()
-    m = re.search(r"#?(\d+)", lower)
+    m = re.search(r"#?\b(\d+)\b", text)
     if m:
-        hid = int(m.group(1))
-        found = next((h for h in active if int(h["hold_id"]) == hid), None)
+        found = next((h for h in active if int(h["hold_id"]) == int(m[1])), None)
         if found:
             return found
-    for h in active:
-        poi_l = str(h.get("poi_name") or "").lower()
-        if any(w in lower for w in poi_l.split() if len(w) >= 4):
-            return h
-    return active[0]
+    wanted = _name_words(text)
+    named = [h for h in active if wanted & _name_words(h.get("poi_name") or "")]
+    if len(named) == 1:
+        return named[0]
+    return active[0] if len(active) == 1 else None
 
 
-def _detect_plan_intent_local(
-    *,
-    text: str,
-    snapshot: dict[str, Any],
-    explicit_invoke: bool,
-) -> Optional[dict[str, Any]]:
+def _match_poi(place: str, pois: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """A ticketed place, only when every word used for it belongs to that place."""
+    wanted = _name_words(place) - {"mahal", "monument"} or _name_words(place)
+    if not wanted:
+        return None
+    hits = []
+    for p in pois:
+        name = _name_words(p["name"])
+        if wanted <= name | _name_words(p["city"]) and wanted & name:
+            hits.append((len(name - wanted), p))
+    hits.sort(key=lambda x: x[0])
+    return hits[0][1] if hits else None
+
+
+def _route_by_rules(text: str) -> str:
     lower = text.lower().strip()
-    has_plan_trigger = explicit_invoke or ai_planner.parse_prompt_date(text) is not None or any(
-        k in lower
-        for k in (
-            "full trip",
-            "trip plan",
-            "itinerary",
-            "draft a plan",
-            "plan a ",
-            "plan to ",
-            "trip to ",
-            "plan our ",
-            "make a plan",
-            "make plan",
-            "plan cost",
-            "add spot",
-            "add place",
-            "add to plan",
-            "remove from plan",
-            "drop from plan",
-            "reschedule",
-            "hold ticket",
-            "reserve ticket",
-            "book ticket",
-            "release ticket",
-            "cancel ticket",
-            "send for approval",
-            "group approval",
-            "start vote",
-            "vote on plan",
-            "finalize plan",
-            "confirm plan",
-            "approve the plan",
-            "approve plan",
-            "reject the plan",
-            "reject plan",
-            "plan status",
-        )
+
+    def has(pattern: str) -> bool:
+        return bool(re.search(pattern, lower))
+
+    if weather.is_weather_question(text) and has(r"\?|weather|forecast|\bpack\b|\bwear\b|\brain|\bcold\b|\bhot\b"):
+        return "WEATHER"
+    if has(r"\b(?:send|put|submit)\b.*\b(?:approval|vote)\b|\bgroup approval\b|\bstart (?:the |a )?vot|\bpropose (?:the |this |our )?plan\b|\bvote on (?:the |this )?plan\b"):
+        return "START_APPROVAL"
+    if has(r"\b(?:finali[sz]e|confirm|lock)\b.*\b(?:plan|approval)\b"):
+        return "FINALIZE_APPROVAL"
+    if has(r"\b(?:approve|accept|reject|decline)\b.*\b(?:plan|it|this)\b") or has(r"^(?:@\w+\s+)?(?:i |yes,? )?(?:approve|accept|reject|decline)\W*$"):
+        return "CAST_VOTE"
+    if has(r"\b(?:release|cancel|let go of)\b.*\b(?:tickets?|holds?|seats?)\b"):
+        return "RELEASE_TICKETS"
+    if has(r"\b(?:remove|delete|drop|skip)\b"):
+        return "REMOVE_SPOT"
+    if has(r"\b(?:reschedule|move|shift|postpone)\b"):
+        return "RESCHEDULE_SPOT"
+    if has(r"\b(?:plan|trip) (?:status|cost|summary)\b|\breadiness\b|\bwhat'?s (?:left|missing)\b|\bnext step\b|\bcheck plan\b|\bstatus\b"):
+        return "PLAN_STATUS"
+    if has(r"\b(?:hold|reserve|book)\b.*\b(?:tickets?|seats?|pass(?:es)?)\b") and not has(r"\badd\b"):
+        return "HOLD_TICKETS"
+    if has(r"\b(?:tickets?|pass(?:es)?) for\b") and not has(r"\badd\b.*\b(?:to|in)\b.*\bplan\b"):
+        return "HOLD_TICKETS"
+    if has(r"^(?:@\w+\s+)?(?:please\s+|can you\s+|let'?s\s+)?(?:add|include|schedule)\b"):
+        return "ADD_SPOT"
+    if ai_planner.infer_transport_mode(text) and has(r"^(?:by|via)\b|\b(?:switch|change|instead|make it|prefer|go|travel)\b") and not has(r"\btrip\b|\bplan\b"):
+        return "CHANGE_TRANSPORT"
+    if has(r"\bplan\b|\bitinerary\b|\btrip to\b|\bvisit\b|\bfull trip\b"):
+        return "DRAFT_PLAN"
+    if ai_planner.parse_prompt_budget(text) or ai_planner.parse_prompt_date(text) or (ai_planner.CHEAPER_WORDS.search(text) and "?" not in text):
+        return "UPDATE_DETAILS"
+    return "OTHER"
+
+
+_ROUTE_SCHEMA = llm.obj(
+    intent=llm.enum(*INTENTS), place=llm.nullable("string"), leg_id=llm.nullable("integer"),
+    date=llm.nullable("string"), start_time=llm.nullable("string"), shift_minutes=llm.nullable("integer"),
+    seats=llm.nullable("integer"), transport_mode=llm.enum(*ai_planner.MODES, optional=True),
+    choice=llm.enum("APPROVE", "REJECT", "ABSTAIN", optional=True),
+)
+
+_ROUTE_PROMPT = (
+    "You route one message sent to the planning assistant of a group trip. Pick the intent:\n"
+    "DRAFT_PLAN: make a new plan, or redo the whole plan. ADD_SPOT: put one place or activity into the plan (also when tickets are mentioned). "
+    "REMOVE_SPOT, RESCHEDULE_SPOT: change one item that is in the plan. CHANGE_TRANSPORT: change how the group travels. "
+    "HOLD_TICKETS: reserve seats only. RELEASE_TICKETS: give reserved seats back. UPDATE_DETAILS: set the trip's dates or budget. "
+    "START_APPROVAL: send the plan for a vote. CAST_VOTE: the sender approves or rejects the plan. FINALIZE_APPROVAL: lock in an approved plan. "
+    "PLAN_STATUS: where the plan stands. WEATHER: weather or what to pack or wear. "
+    "OTHER: everything else, such as questions, advice, or giving a person a task.\n"
+    "Fill the other fields only from what the message says; otherwise null. place: the name of the place or activity in their words. "
+    "leg_id: from the plan list. date: YYYY-MM-DD, using the trip dates for 'day 2' or weekdays. start_time: HH:MM, 24-hour. "
+    "shift_minutes: how much later (or negative, earlier) to move an item."
+)
+
+
+def _route(text: str, snapshot: dict[str, Any], history: str) -> dict[str, Any]:
+    """Pick the intent, then replace every detail the message itself settles, and drop details it does not support."""
+    trip = snapshot.get("trip") or {}
+    legs = (snapshot.get("active_itinerary") or {}).get("legs") or []
+    listing = "\n".join(f"leg_id {l['leg_id']}: {l['kind']} {l['title']}, {fmt_when(l['span_start'])}" for l in legs)
+    answer, _ = llm.complete_json(
+        _ROUTE_PROMPT,
+        f"Today: {ist_today()}\nTrip: {trip.get('title')}, {trip.get('start_date')} to {trip.get('end_date')}\n"
+        f"Plan:\n{listing or 'no plan yet'}\nEarlier messages:\n{history or 'none'}\nMessage: {text}",
+        _ROUTE_SCHEMA, name="chat_route", timeout=12.0,
     )
-    if not has_plan_trigger:
-        return None
-
-    active_itin = snapshot.get("active_itinerary")
-    legs = (active_itin or {}).get("legs") or []
-    holds = snapshot.get("holds") or []
-    member_count = max(1, int(snapshot.get("member_count") or 1))
-
-    # 1. Vote / Acceptance intents
-    if any(k in lower for k in ("send for approval", "group approval", "start vote", "put for vote", "propose plan", "vote on plan")):
-        return {"intent": "START_APPROVAL"}
-
-    if any(k in lower for k in ("finalize plan", "confirm plan", "lock plan", "lock approval")):
-        return {"intent": "FINALIZE_APPROVAL"}
-
-    if re.search(r"\b(?:approve|accept)\b.*\bplan\b", lower) or lower in ("approve", "i approve", "yes approve"):
-        return {"intent": "CAST_VOTE", "choice": "APPROVE"}
-
-    if re.search(r"\b(?:reject|decline)\b.*\bplan\b", lower) or lower in ("reject", "i reject"):
-        return {"intent": "CAST_VOTE", "choice": "REJECT"}
-
-    # 2. Full trip plan generation or transport change ("by plane", "via plane", "switch to flight")
-    if any(
-        k in lower
-        for k in (
-            "full trip",
-            "full plan",
-            "plan a ",
-            "plan to ",
-            "trip to ",
-            "plan our ",
-            "draft plan",
-            "draft a plan",
-            "generate plan",
-            "create itinerary",
-            "make a plan",
-            "make plan",
-        )
-    ):
-        return {"intent": "DRAFT_FULL_PLAN", "prompt": text}
-
-    t_mode_match = None
-    if any(k in lower for k in ("plane", "flight", "fly", "air ")):
-        t_mode_match = "FLIGHT"
-    elif any(k in lower for k in ("train", "rail", "vande bharat", "shatabdi")):
-        t_mode_match = "TRAIN"
-    elif any(k in lower for k in ("car", "cab", "taxi", "drive", "suv", "road")):
-        t_mode_match = "CAR"
-    elif any(k in lower for k in ("bus", "volvo", "coach")):
-        t_mode_match = "BUS"
-
-    if t_mode_match and any(k in lower for k in ("by ", "via ", "switch", "change", "use ", "instead", "make it", "prefer", "travel")):
-        return {"intent": "CHANGE_TRANSPORT", "transport_mode": t_mode_match}
-
-    parsed_date = ai_planner.parse_prompt_date(text)
-    parsed_budget = ai_planner.parse_prompt_budget(text)
-    if (parsed_date is not None or (parsed_budget is not None and any(k in lower for k in ("budget", "ceiling", "under", "limit", "inr", "rs", "₹")))) and not any(
-        k in lower for k in ("plan status", "plan cost", "status", "readiness")
-    ):
-        if active_itin:
-            return {
-                "intent": "UPDATE_PLAN_DETAILS",
-                "parsed_date": parsed_date,
-                "parsed_budget": parsed_budget,
-                "transport_mode": t_mode_match,
-                "prompt": text,
-            }
-        return {"intent": "DRAFT_FULL_PLAN", "prompt": text}
-
-    # 3. Release ticket hold
-    if any(k in lower for k in ("release ticket", "cancel ticket", "release hold", "cancel hold")):
-        hold = _match_hold(text, holds)
-        return {"intent": "RELEASE_TICKETS", "hold": hold}
-
-    # 4. Add spot / place / transport / stay (check before pure HOLD_TICKETS so "add X and hold tickets" adds spot + holds)
-    if any(k in lower for k in ("add ", "visit ", "include ", "schedule ")) and (
-        explicit_invoke
-        or any(k in lower for k in ("plan", "spot", "place", "itinerary", "temple", "chariot", "fort", "basilica", "beach", "train", "car", "cab", "bus", "hotel", "stay", "visit"))
-    ):
-        pois = inventory_repo.search_pois_and_slots(text, min_seats=1)
-        return {"intent": "ADD_SPOT", "poi_match": pois[0] if pois else None, "hold_tickets": "ticket" in lower or "seat" in lower or bool(pois and pois[0].get("available_slots"))}
-
-    # 5. Hold / book tickets for an existing spot
-    if any(k in lower for k in ("hold ticket", "reserve ticket", "book ticket", "hold seat", "tickets for", "pass for")):
-        seats_m = re.search(r"\b(\d+)\s*(?:ticket|tickets|seat|seats|pass|passes)\b", lower)
-        seats = int(seats_m.group(1)) if seats_m else member_count
-        pois = inventory_repo.search_pois_and_slots(text, min_seats=1)
-        return {"intent": "HOLD_TICKETS", "seats": seats, "poi_match": pois[0] if pois else None}
-
-    # 6. Remove spot / leg
-    if any(k in lower for k in ("remove ", "delete ", "drop ")) and any(k in lower for k in ("plan", "spot", "leg", "itinerary", "flight", "hotel", "train", "car", "temple", "chariot", "fort", "basilica")):
-        leg = _match_leg(text, legs)
-        return {"intent": "REMOVE_SPOT", "leg": leg}
-
-    # 7. Reschedule spot / leg
-    if any(k in lower for k in ("reschedule", "move ", "shift ")):
-        leg = _match_leg(text, legs)
-        return {"intent": "RESCHEDULE_SPOT", "leg": leg}
-
-    # 8. Plan status / readiness check
-    if any(k in lower for k in ("plan status", "plan cost", "status", "readiness", "summary", "check plan", "next step", "what's left", "whats left", "missing")):
-        return {"intent": "PLAN_STATUS"}
-
-    return None
+    rules = _route_by_rules(text)
+    route = answer or {
+        "intent": rules, "place": None, "leg_id": None, "date": None, "start_time": None,
+        "shift_minutes": None, "seats": None, "transport_mode": None, "choice": None,
+    }
+    lower = text.lower()
+    # Voting and locking in a plan act in someone's name, so the message itself has to say so.
+    if route["intent"] == "CAST_VOTE" and not re.search(r"\b(?:approv\w*|accept\w*|agree\w*|yes|reject\w*|declin\w*|no|abstain|vote)\b", lower):
+        route["intent"] = "OTHER"
+    if route["intent"] == "FINALIZE_APPROVAL" and rules != "FINALIZE_APPROVAL":
+        route["intent"] = "PLAN_STATUS"
+    route["date"] = _find_day(text, snapshot) or (parse_day(route["date"]) if re.search(r"\d", text) else None)
+    route["start_time"] = _find_clock(text) or (parse_clock(route["start_time"]) if route["start_time"] and re.search(r"\d", text) else None)
+    if route["start_time"] is None:
+        route["start_time"] = next((c for w, c in (("sunset", time(16, 0)), ("evening", time(17, 0)), ("morning", time(9, 0))) if w in lower), None)
+    said = _find_seats(text)
+    route["seats"] = said or (route["seats"] if route["seats"] and str(route["seats"]) in text else None)
+    route["transport_mode"] = ai_planner.infer_transport_mode(text)
+    if re.search(r"\b(?:reject|decline|no|disagree)\b", lower):
+        route["choice"] = "REJECT"
+    elif not route["choice"]:
+        route["choice"] = "ABSTAIN" if "abstain" in lower else "APPROVE"
+    by_id = next((l for l in legs if route["leg_id"] is not None and int(l["leg_id"]) == int(route["leg_id"])), None)
+    route["leg"] = _match_leg(text, legs) or by_id
+    return route
 
 
-def _detect_plan_intent_llm(
-    *,
-    text: str,
-    snapshot: dict[str, Any],
-) -> Optional[dict[str, Any]]:
-    if os.environ.get("PYTEST_CURRENT_TEST") or not (settings.openai_api_key or settings.gemini_api_key):
-        return None
-    pois = inventory_repo.search_pois_and_slots("", min_seats=1)
-    poi_brief = [
-        {
-            "poi_id": p["poi_id"],
-            "name": p["name"],
-            "city": p["city"],
-            "slots": [
-                {"slot_id": s["slot_id"], "circuit": s["circuit"], "price_inr": float(s["price_inr"]), "seats_remaining": s["seats_remaining"]}
-                for s in p.get("available_slots", [])[:2]
-            ],
-        }
-        for p in pois[:8]
-    ]
-    active = snapshot.get("active_itinerary") or {}
-    legs_brief = [
-        {"leg_id": l.get("leg_id"), "seq": l.get("seq"), "kind": l.get("kind"), "title": l.get("title")}
-        for l in (active.get("legs") or [])[:8]
-    ]
-    sys_prompt = (
-        "You are Yatra Copilot's trip plan router. Return strict JSON ONLY.\n"
-        "Allowed intents: 'DRAFT_FULL_PLAN'|'ADD_SPOT'|'REMOVE_SPOT'|'RESCHEDULE_SPOT'|'HOLD_TICKETS'|'RELEASE_TICKETS'|'START_APPROVAL'|'CAST_VOTE'|'FINALIZE_APPROVAL'|'PLAN_STATUS'|'NONE'.\n"
-        "Keys: intent, title (string|null), kind ('FLIGHT'|'HOTEL'|'ATTRACTION'|'TRANSFER'|'ACTIVITY'|null), "
-        "poi_id (int|null), slot_id (int|null), leg_id (int|null), seats (int|null), hold_tickets (bool), "
-        "choice ('APPROVE'|'REJECT'|'ABSTAIN'|null), span_start_iso (string|null), span_end_iso (string|null), est_cost_inr (number|null).\n"
-        "Use 'NONE' for normal chat or human task assignments."
-    )
-    user_prompt = (
-        f"Legs: {json.dumps(legs_brief)}\n"
-        f"POIs/Slots: {json.dumps(poi_brief)}\n"
-        f"Readiness: {json.dumps(snapshot.get('readiness', {}))}\n"
-        f"Message: {text}"
-    )
-    try:
-        if settings.openai_api_key:
-            with httpx.Client(timeout=7.0) as client:
-                res = client.post(
-                    "https://api.openai.com/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {settings.openai_api_key}", "Content-Type": "application/json"},
-                    json={
-                        "model": settings.openai_model or "gpt-4o-mini",
-                        "messages": [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}],
-                        "response_format": {"type": "json_object"},
-                        "temperature": 0.1,
-                    },
-                )
-                if res.status_code == 200:
-                    data = json.loads(res.json()["choices"][0]["message"]["content"])
-                    if data.get("intent") and data["intent"] != "NONE":
-                        return data
-        if settings.gemini_api_key:
-            model_name = settings.gemini_model or "gemini-2.5-flash"
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={settings.gemini_api_key}"
-            with httpx.Client(timeout=6.0) as client:
-                res = client.post(
-                    url,
-                    json={
-                        "contents": [{"parts": [{"text": f"{sys_prompt}\n\n{user_prompt}"}]}],
-                        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
-                    },
-                )
-                if res.status_code == 200:
-                    data = json.loads(res.json()["candidates"][0]["content"]["parts"][0]["text"])
-                    if data.get("intent") and data["intent"] != "NONE":
-                        return data
-    except Exception as exc:
-        logger.warning("LLM plan router fallback: %s", exc)
-    return None
+def _is_plan_followup(conversation_id: int, message: dict[str, Any]) -> bool:
+    """A short 'by plane' or a date, sent right after (or in reply to) something Copilot said."""
+    body = (message.get("body") or "").strip()
+    if len(body.split()) > 14:
+        return False
+    if not re.search(r"\b(?:by|via|switch to|make it|change to)\b", body.lower()) and not ai_planner.parse_prompt_date(body):
+        return False
+    if not (ai_planner.infer_transport_mode(body) or ai_planner.parse_prompt_date(body)):
+        return False
+    earlier = [m for m in chat_repo.get_recent_messages(conversation_id, limit=8) if int(m["message_id"]) < int(message["message_id"])]
+    if not earlier:
+        return False
+    replied = next((m for m in earlier if m["message_id"] == message.get("reply_to_message_id")), earlier[-1])
+    return replied.get("sender_type") == "AGENT"
 
 
-def _build_compact_plan_status_reply(snapshot: dict[str, Any]) -> str:
-    r = snapshot.get("readiness") or {}
-    itin = snapshot.get("active_itinerary")
-    budget_ceil = snapshot.get("group_budget_ceiling")
-    budget_note = f" | Budget: INR {float(budget_ceil):,.0f}" if budget_ceil else ""
-    if not itin:
-        return (
-            "**Plan Status · Not Started**\n"
-            f"- Legs: 0 scheduled{budget_note}\n"
-            "- Next: Ask `@copilot make a plan to <city>` (train, car, bus, or flight)"
-        )
-    legs = itin.get("legs") or []
-    spots_line = ", ".join(f"{l['kind']}: {l['title'][:28]}" for l in legs[:3])
-    if len(legs) > 3:
-        spots_line += f" +{len(legs) - 3} more"
-    total_cost = float(r.get("total_cost_inr") or 0)
-    within = ""
-    if budget_ceil:
-        within = " (Within Budget)" if total_cost <= float(budget_ceil) else " (Over Budget)"
-    return (
-        f"**Plan v{itin.get('version', 1)} · {itin.get('status', 'DRAFT')}**\n"
-        f"- Spots ({len(legs)}): {spots_line or 'None'}\n"
-        f"- Tickets Held: {r.get('active_holds_count', 0)} | Est. Total: INR {total_cost:,.0f}{budget_note}{within}\n"
-        f"- Acceptance: {r.get('approve_count', 0)}/{r.get('member_count', 0)} members | Next: {r.get('next_step')}"
-    )
+def _recent_user_text(conversation_id: int, message_id: int, limit: int = 4) -> str:
+    recent = chat_repo.get_recent_messages(conversation_id, limit=12)
+    said = [m["body"][:300] for m in recent if m["sender_type"] == "USER" and int(m["message_id"]) < int(message_id)]
+    return "\n".join(said[-limit:])
+
+
+# ---------------------------------------------------------------------------
+# Answering
+# ---------------------------------------------------------------------------
 
 
 def _post_agent_message(
@@ -406,49 +309,431 @@ def _post_agent_message(
     )
 
 
-def _is_plan_followup(conversation_id: int, message: dict[str, Any], viewer_user_id: int) -> bool:
-    """True when the user replied to a Copilot plan message or sent an immediate transport/plan follow-up."""
-    body = message.get("body") or ""
-    lower = body.lower().strip()
-    if len(lower.split()) > 14:
-        return False
-    is_followup_phrase = any(
-        k in lower
-        for k in (
-            "by plane", "via plane", "by flight", "via flight",
-            "by car", "via car", "by cab", "via cab",
-            "by train", "via train", "by bus", "via bus",
-            "switch to ", "make it ", "change to ",
+class _Turn:
+    """One incoming message and what Copilot does with it."""
+
+    def __init__(self, conversation: dict[str, Any], message: dict[str, Any], user_id: int):
+        self.conversation, self.message, self.user_id = conversation, message, user_id
+        self.conv_id = int(conversation["conversation_id"])
+        self.message_id = int(message["message_id"])
+        self.text = message.get("body") or ""
+        self.trip_id = 0
+        self.snapshot: dict[str, Any] = {}
+        self.events: list[tuple[str, dict[str, Any]]] = []
+
+    @property
+    def itinerary(self) -> Optional[dict[str, Any]]:
+        return self.snapshot.get("active_itinerary")
+
+    @property
+    def legs(self) -> list[dict[str, Any]]:
+        return (self.itinerary or {}).get("legs") or []
+
+    @property
+    def member_count(self) -> int:
+        return max(1, int(self.snapshot.get("member_count") or 1))
+
+    def refresh(self) -> None:
+        self.snapshot = itinerary_repo.get_trip_plan_snapshot(self.trip_id)
+
+    def plan_changed(self) -> None:
+        self.refresh()
+        self.events.append(("itinerary_updated", {
+            "conversation_id": self.conv_id, "trip_id": self.trip_id, "itinerary_id": (self.itinerary or {}).get("itinerary_id"),
+        }))
+
+    def _audit(self, classification: str, summary: str, action: str, authorized: bool) -> dict[str, Any]:
+        return chat_task_repo.create_agent_audit(
+            conversation_id=self.conv_id, trigger_message_id=self.message_id, agent_mode=self.conversation.get("agent_mode", "ACTIVE"),
+            classification=classification, summary=summary[:300], action_taken=action,
+            authorized_by_user_id=self.user_id if authorized else None,
         )
-    ) or ai_planner.parse_prompt_date(body) is not None
-    if not is_followup_phrase:
-        return False
-    recent = chat_repo.list_messages(conversation_id, viewer_user_id, limit=6)
-    recent = chat_repo.get_recent_messages(conversation_id, limit=8)
-    prev_msgs = [m for m in recent if int(m["message_id"]) < int(message["message_id"])]
-    if not prev_msgs:
-        return False
-    last_msg = prev_msgs[-1]
-    if last_msg.get("sender_type") == "AGENT":
-        return True
-    if message.get("reply_to_message_id"):
-        replied = next((m for m in prev_msgs if int(m["message_id"]) == int(message["reply_to_message_id"])), None)
-        if replied and replied.get("sender_type") == "AGENT":
-            return True
-    return False
+
+    def reply(self, body: str, *, classification: str = "PLAN_STATUS", action: str = "ANSWERED", authorized: bool = False) -> dict[str, Any]:
+        audit = self._audit(classification, body.split("\n")[0].strip("* "), action, authorized)
+        msg = _post_agent_message(
+            conversation_id=self.conv_id, body=body, message_type="PLAN_SUMMARY", reply_to_message_id=self.message_id,
+            agent_metadata={
+                "classification": classification, "trip_id": self.trip_id or None, "audit_id": audit["audit_id"],
+                "itinerary_id": (self.itinerary or {}).get("itinerary_id"),
+            },
+            viewer_user_id=self.user_id,
+        )
+        return {"agent_message": msg, "proposed_task": None, "plan_action": None, "audit": audit, "events": self.events}
+
+    def propose(self, body: str, **action: Any) -> dict[str, Any]:
+        """Post a card that changes nothing until someone confirms it."""
+        itinerary_id = (self.itinerary or {}).get("itinerary_id")
+        created = chat_plan_repo.create_plan_action(
+            conversation_id=self.conv_id, source_message_id=self.message_id, trip_id=self.trip_id,
+            itinerary_id=itinerary_id, requested_by_user_id=self.user_id, **action,
+        )
+        audit = self._audit("PLAN_ACTION", created["title"], "PLAN_ACTION_PROPOSED", False)
+        msg = _post_agent_message(
+            conversation_id=self.conv_id, body=body, message_type="AGENT_PROPOSAL", reply_to_message_id=self.message_id,
+            agent_metadata={
+                "classification": "PLAN_ACTION", "plan_action_id": created["action_id"], "trip_id": self.trip_id, "audit_id": audit["audit_id"],
+            },
+            viewer_user_id=self.user_id,
+        )
+        chat_plan_repo.update_plan_action(created["action_id"], {"source_message_id": int(msg["message_id"])})
+        created = chat_plan_repo.get_plan_action(created["action_id"])
+        self.events.append(("plan_action_new", {"conversation_id": self.conv_id, "plan_action": created}))
+        return {"agent_message": msg, "proposed_task": None, "plan_action": created, "audit": audit, "events": self.events}
 
 
-def _merge_recent_plan_prompt(conv_id: int, text: str) -> str:
-    """Combines recent user context (destination/transport) when a follow-up gives only budget/date."""
-    if ai_planner.extract_destination(text, fallback="") != "":
-        return text
-    recent = chat_repo.get_recent_messages(conv_id, limit=8)
-    user_bits = [
-        m.get("body") or ""
-        for m in recent
-        if m.get("sender_type") == "USER"
-    ]
-    return " | ".join([*user_bits[-3:], text])
+def _budget_text(snapshot: dict[str, Any]) -> str:
+    budget = snapshot.get("group_budget_ceiling")
+    if not budget:
+        return ""
+    total = float((snapshot.get("readiness") or {}).get("total_cost_inr") or 0)
+    return f" | Budget: {_inr(budget)} ({'Within Budget' if total <= float(budget) else 'Over Budget'})"
+
+
+def _plan_reply(turn: _Turn, headline: str, notes: list[str] | None = None) -> str:
+    itin, r = turn.itinerary or {}, turn.snapshot["readiness"]
+    travel = next((l["title"] for l in turn.legs if (l.get("supplier_meta") or {}).get("role") == "outbound"), None)
+    hotel = next((l["title"] for l in turn.legs if l["kind"] == "HOTEL"), None)
+    todo = [re.sub(r" — .*", "", l["title"]) for l in turn.legs if l["kind"] in ("ATTRACTION", "ACTIVITY")]
+    lines = [f"**Plan v{itin['version']} {headline}**"]
+    if notes:
+        lines.append(f"- Note: {' '.join(notes)}")
+    if travel or hotel:
+        lines.append("- " + " | ".join(x for x in (travel, hotel) if x))
+    if todo:
+        lines.append(f"- To do ({len(todo)}): " + ", ".join(todo[:5]) + (f" +{len(todo) - 5} more" if len(todo) > 5 else ""))
+    lines.append(
+        f"- Est. Total: {_inr(r['total_cost_inr'])} ({_inr(r['total_cost_inr'] / turn.member_count)} each){_budget_text(turn.snapshot)}"
+    )
+    lines.append(f"- Next: {r['next_step']}")
+    return "\n".join(lines)
+
+
+def _trip_dates_text(trip: dict[str, Any]) -> str:
+    return f"{fmt_day(trip['start_date'])} to {fmt_day(trip['end_date'])}"
+
+
+# ---------------------------------------------------------------------------
+# What each intent does
+# ---------------------------------------------------------------------------
+
+
+def _do_draft(turn: _Turn, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+    history = _recent_user_text(turn.conv_id, turn.message_id) if not ai_planner.extract_destination(turn.text) else ""
+    res = ai_planner.draft_itinerary_with_self_correction(
+        trip_id=turn.trip_id, user_id=turn.user_id, prompt=turn.text, history=history, overrides=overrides, whole_plan=True,
+    )
+    turn.plan_changed()
+    return turn.reply(
+        _plan_reply(turn, f"Drafted · {res['itinerary']['summary']}", res["notes"]),
+        classification="PLAN_DRAFT", action="PLAN_DRAFTED", authorized=True,
+    )
+
+
+def _do_update_details(turn: _Turn) -> dict[str, Any]:
+    trip = turn.snapshot["trip"]
+    budget = ai_planner.parse_prompt_budget(turn.text)
+    day, days = ai_planner.parse_prompt_date(turn.text), ai_planner.parse_prompt_days(turn.text)
+    if not (budget or day or days) and turn.legs and ai_planner.CHEAPER_WORDS.search(turn.text):
+        return _do_draft(turn, {"kind": "REVISE"})
+    if int(trip["organizer_id"]) != turn.user_id:
+        raise DomainError("Only the organizer can change the trip's dates or budget.")
+    if not (budget or day or days):
+        raise DomainError("Tell me the new date or budget, for example: 12 February, budget 50,000.")
+    if budget:
+        if ai_planner.PER_PERSON_WORDS.search(turn.text):
+            budget *= turn.member_count
+        trip_repo.update_trip(turn.trip_id, {"group_budget_inr": budget})
+    if (day or days) and turn.legs:
+        # The plan's bookings belong to the old dates, so new dates need a new draft.
+        first = (turn.legs[0].get("supplier_meta") or {})
+        return _do_draft(turn, {
+            "kind": "NEW", "start_date": day or trip["start_date"], "days": days,
+            "destination": ai_planner.trip_destination(trip, turn.itinerary), "transport_mode": first.get("mode"),
+        })
+    if day or days:
+        start = day or trip["start_date"]
+        end = start + timedelta(days=(days - 1) if days else (trip["end_date"] - trip["start_date"]).days)
+        ai_planner.check_trip_dates(start, end)
+        trip_repo.update_trip(turn.trip_id, {"start_date": start, "end_date": end})
+    turn.plan_changed()
+    trip = turn.snapshot["trip"]
+    if turn.legs:
+        return turn.reply(_plan_reply(turn, "Budget Updated"), action="PLAN_PREFERENCES_UPDATED", authorized=True)
+    return turn.reply(
+        f"**Trip Updated**\n- Dates: {_trip_dates_text(trip)}\n- Budget: {_inr(turn.snapshot.get('group_budget_ceiling'))} for the group\n"
+        "- Next: Tell me where you want to go and I'll draft a plan.",
+        action="PLAN_PREFERENCES_UPDATED", authorized=True,
+    )
+
+
+def _do_change_transport(turn: _Turn, route: dict[str, Any]) -> dict[str, Any]:
+    mode = route["transport_mode"]
+    if mode not in ai_planner.MODES:
+        raise DomainError("How would you like to travel: flight, train, bus or car?")
+    if not turn.legs:
+        return _do_draft(turn)
+    label = ai_planner.MODE_LABEL[mode]
+    itinerary_id = int(turn.itinerary["itinerary_id"])
+    if turn.itinerary["status"] == "DRAFT":
+        dropped = ai_planner.change_transport(turn.trip_id, itinerary_id, mode)["dropped"]
+        turn.plan_changed()
+        notes = [f"No time left for: {', '.join(dropped)}."] if dropped else None
+        return turn.reply(_plan_reply(turn, f"Updated · Going by {label}", notes), classification="PLAN_DRAFT", action="TRANSPORT_UPDATED", authorized=True)
+    legs = ai_planner.preview_transport(ai_planner.load_context(turn.trip_id), turn.itinerary, mode)
+    if not legs:
+        raise DomainError("Nobody in the group needs to travel to get there.")
+    cost = sum(l["est_cost_inr"] for l in legs)
+    return turn.propose(
+        f"**Transport Update Proposal**\n- New: {legs[0]['title']}{f' and {len(legs) - 1} more' if len(legs) > 1 else ''}\n"
+        f"- Est Cost: {_inr(cost)} ({turn.member_count} members)\n- This reopens the plan, so everyone votes again.",
+        action_type="CHANGE_TRANSPORT", title=f"Switch transport to {label.lower()}", summary=f"{label} · {_inr(cost)}", payload={"mode": mode},
+    )
+
+
+def _pick_slot(turn: _Turn, poi: dict[str, Any], route: dict[str, Any], seats: int, *, planned: bool) -> dict[str, Any]:
+    """`planned`: prefer the visit already in the plan (holding seats) or avoid it (adding a stop).
+
+    A slot for exactly this place on the trip, on the asked day and near the asked time. Raises with the reason if there is none."""
+    trip = turn.snapshot["trip"]
+    start, end, day = trip["start_date"], trip["end_date"], route["date"]
+    if day and not start <= day <= end:
+        raise DomainError(f"{fmt_day(day)} is outside this trip ({_trip_dates_text(trip)}), so I haven't picked tickets for {poi['name']}.")
+    slots = [s for s in ai_planner.list_window_slots(start, end) if int(s["poi_id"]) == int(poi["poi_id"])]
+    destination = ai_planner.trip_destination(trip, turn.itinerary)
+    if destination and not places.same_place(poi["city"], destination):
+        raise DomainError(f"{poi['name']} is in {poi['city']}, but this trip goes to {destination}.")
+    if not slots:
+        raise DomainError(f"There are no {poi['name']} tickets on sale between {_trip_dates_text(trip)}.")
+    on_day = [s for s in slots if not day or s["window_start"].astimezone(IST).date() == day]
+    if not on_day:
+        others = ", ".join(dict.fromkeys(fmt_day(s["window_start"]) for s in slots))
+        raise DomainError(f"{poi['name']} has no tickets on {fmt_day(day)}. Dates on this trip: {others}.")
+    roomy = [s for s in on_day if int(s["seats_remaining"]) >= seats]
+    if not roomy:
+        most = max(int(s["seats_remaining"]) for s in on_day)
+        raise DomainError(f"{seats} seats is too many for {poi['name']}: the most left in one slot is {most}.")
+    windows = ai_planner.plan_windows(trip, turn.legs)
+
+    def cost(slot: dict[str, Any]) -> tuple:
+        clock = slot["window_start"].astimezone(IST)
+        off = abs((clock.hour * 60 + clock.minute) - (route["start_time"].hour * 60 + route["start_time"].minute)) if route["start_time"] else 0
+        there = any(lo <= slot["window_start"] and slot["window_end"] <= hi for lo, hi in windows)
+        clash = any(
+            l["span_start"] < slot["window_end"] and l["span_end"] > slot["window_start"] and l.get("slot_id") != slot["slot_id"] for l in turn.legs
+        )
+        in_plan = any(l.get("slot_id") and int(l["slot_id"]) == int(slot["slot_id"]) for l in turn.legs)
+        return (off, in_plan != planned, not there, clash, slot["window_start"])
+
+    best = min(roomy, key=cost)
+    if not planned and any(l.get("slot_id") and int(l["slot_id"]) == int(best["slot_id"]) for l in turn.legs):
+        raise DomainError(f"{poi['name']} at {fmt_when(best['window_start'])} is already in the plan. Name another day or time to add a second visit.")
+    return best
+
+
+def _wanted_place(turn: _Turn, route: dict[str, Any]) -> Optional[dict[str, Any]]:
+    pois = inventory_repo.list_pois()
+    if route["place"]:
+        poi = _match_poi(route["place"], pois)
+        if poi:
+            return poi
+    # The place as written, without the date, time, count and command words around it.
+    words = re.sub(r"@\w+|\d+(?:st|nd|rd|th)?|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b", " ", turn.text, flags=re.I)
+    return _match_poi(words, pois)
+
+
+def _do_add(turn: _Turn, route: dict[str, Any]) -> dict[str, Any]:
+    poi = _wanted_place(turn, route)
+    if (turn.itinerary or {}).get("status") == "CONFIRMED":
+        raise ConflictError("This plan is already booked, so I can't add to it.")
+    if poi:
+        seats = route["seats"] or turn.member_count
+        slot = _pick_slot(turn, poi, route, seats, planned=False)
+        busy = next((l for l in turn.legs if l["span_start"] < slot["window_end"] and l["span_end"] > slot["window_start"]), None)
+        if busy:
+            raise DomainError(
+                f"{poi['name']} at {fmt_when(slot['window_start'])} clashes with '{busy['title']}'. "
+                f"Say 'remove leg {busy['seq']}' first, or name another day or time."
+            )
+        cost = float(slot["price_inr"]) * seats
+        title = f"{poi['name']} — {slot['circuit']}"[:170]
+        return turn.propose(
+            f"**Add Spot Proposal**\n- Place: {title}\n- Time: {fmt_when(slot['window_start'])} | Est: {_inr(cost)}\n"
+            f"- Tickets: Hold {seats} seats ({slot['seats_remaining']} left)",
+            action_type="ADD_SPOT", title=f"Add {title[:80]}", summary=f"{fmt_when(slot['window_start'])} · {_inr(cost)}",
+            poi_id=int(poi["poi_id"]), slot_id=int(slot["slot_id"]),
+            payload={
+                "kind": "ATTRACTION", "title": title, "span_start": slot["window_start"].isoformat(), "span_end": slot["window_end"].isoformat(),
+                "est_cost_inr": cost, "seats": seats, "hold_tickets": True,
+                "supplier_meta": {"circuit": slot["circuit"], "seats": seats, "price_source": "ticket_price", "destination": poi["city"]},
+            },
+        )
+    if not turn.legs and not ai_planner.trip_destination(turn.snapshot["trip"], None):
+        raise DomainError("There is no plan to add to yet. Tell me the city first, for example: plan a trip to Udaipur.")
+    leg = ai_planner.resolve_addition(ai_planner.load_context(turn.trip_id), turn.legs, turn.text)
+    leg.pop("engine")
+    if leg.get("slot_id"):  # the model spotted a ticketed place that the name match missed
+        found = next(p for p in inventory_repo.list_pois() if int(p["poi_id"]) == int(leg["poi_id"]))
+        return _do_add(turn, {**route, "place": found["name"]})
+    estimate = f"about {_inr(leg['est_cost_inr'])} (an estimate)" if leg["est_cost_inr"] else "no cost added"
+    return turn.propose(
+        f"**Add Spot Proposal**\n- Place: {leg['title']}\n- Time: {fmt_when(leg['start'])} | {estimate}\n- No tickets needed or sold here",
+        action_type="ADD_SPOT", title=f"Add {leg['title'][:80]}", summary=f"{fmt_when(leg['start'])} · {estimate}",
+        payload={
+            "kind": leg["kind"], "title": leg["title"], "span_start": leg["start"].isoformat(), "span_end": leg["end"].isoformat(),
+            "est_cost_inr": leg["est_cost_inr"], "seats": turn.member_count, "hold_tickets": False, "supplier_meta": leg["supplier_meta"],
+        },
+    )
+
+
+def _do_hold(turn: _Turn, route: dict[str, Any]) -> dict[str, Any]:
+    poi = _wanted_place(turn, route)
+    if not poi:
+        trip = turn.snapshot["trip"]
+        names = list(dict.fromkeys(s["poi_name"] for s in ai_planner.list_window_slots(trip["start_date"], trip["end_date"])))
+        dest = ai_planner.trip_destination(trip, turn.itinerary)
+        near = [p["name"] for p in inventory_repo.list_pois() if p["name"] in names and (not dest or places.same_place(p["city"], dest))]
+        raise DomainError(
+            "I don't have tickets for that place. " + (f"On this trip I can hold tickets for: {', '.join(near)}." if near else "Name a monument on your trip.")
+        )
+    seats = route["seats"] or turn.member_count
+    slot = _pick_slot(turn, poi, route, seats, planned=True)
+    cost = float(slot["price_inr"]) * seats
+    leg = next((l for l in turn.legs if l.get("slot_id") and int(l["slot_id"]) == int(slot["slot_id"])), None)
+    return turn.propose(
+        f"**Ticket Hold Proposal**\n- Spot: {poi['name']} ({slot['circuit']})\n- Time: {fmt_when(slot['window_start'])}\n"
+        f"- Seats: {seats} ({slot['seats_remaining']} left) | Cost: {_inr(cost)}",
+        action_type="HOLD_TICKETS", title=f"Hold {seats} tickets · {poi['name'][:60]}", summary=f"{fmt_when(slot['window_start'])} · {_inr(cost)}",
+        target_leg_id=int(leg["leg_id"]) if leg else None, poi_id=int(poi["poi_id"]), slot_id=int(slot["slot_id"]),
+        payload={"seats": seats, "est_cost_inr": cost},
+    )
+
+
+def _do_release(turn: _Turn) -> dict[str, Any]:
+    holds = [h for h in turn.snapshot.get("holds") or [] if h.get("state") == "HELD"]
+    if not holds:
+        raise DomainError("There are no held tickets to release.")
+    hold = _match_hold(turn.text, holds)
+    if not hold:
+        raise DomainError("Which hold? " + ", ".join(f"#{h['hold_id']} {h.get('poi_name')} ({h['seats']} seats)" for h in holds))
+    return turn.propose(
+        f"**Release Ticket Hold**\n- Hold #{hold['hold_id']}: {hold.get('poi_name', 'Ticket')} ({hold['seats']} seats)",
+        action_type="RELEASE_TICKETS", title=f"Release {hold['seats']} tickets · {hold.get('poi_name', 'Slot')}", summary=f"Hold #{hold['hold_id']}",
+        hold_id=int(hold["hold_id"]), slot_id=int(hold["slot_id"]), payload={"hold_id": int(hold["hold_id"]), "seats": int(hold["seats"])},
+    )
+
+
+def _need_leg(turn: _Turn, route: dict[str, Any]) -> dict[str, Any]:
+    if not turn.legs:
+        raise DomainError("There is no plan yet, so there is nothing to change.")
+    if not route["leg"]:
+        items = ", ".join(f"{l['seq']}. {re.sub(r' — .*', '', l['title'])}" for l in turn.legs[:10])
+        raise DomainError(f"I couldn't tell which item you mean. The plan has: {items}. You can say 'leg 3'.")
+    return route["leg"]
+
+
+def _do_remove(turn: _Turn, route: dict[str, Any]) -> dict[str, Any]:
+    leg = _need_leg(turn, route)
+    return turn.propose(
+        f"**Remove Spot Proposal**\n- Spot: {leg['title']}, {fmt_when(leg['span_start'])}\n- Any ticket hold for it is released too",
+        action_type="REMOVE_SPOT", title=f"Remove {leg['title'][:75]}", summary=f"{leg['kind']} · {_inr(leg['est_cost_inr'])}",
+        target_leg_id=int(leg["leg_id"]), payload={"leg_id": int(leg["leg_id"]), "title": leg["title"]},
+    )
+
+
+def _do_reschedule(turn: _Turn, route: dict[str, Any]) -> dict[str, Any]:
+    leg = _need_leg(turn, route)
+    if leg.get("slot_id"):
+        raise DomainError(
+            f"'{leg['title']}' has a fixed ticket time ({fmt_when(leg['span_start'])}). Remove it, then ask me to add it on the day and time you want."
+        )
+    old = leg["span_start"].astimezone(IST)
+    if route["date"] or route["start_time"]:
+        start = at_ist(route["date"] or old.date(), route["start_time"] or old.time())
+    else:
+        m = re.search(r"(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?)\b", turn.text.lower())
+        minutes = (float(m[1]) * (60 if m[2].startswith("h") else 1) * (-1 if "earlier" in turn.text.lower() else 1)) if m else None
+        if minutes is None:
+            raise DomainError(f"When should '{leg['title']}' be instead? For example: move it to 4 pm.")
+        start = old + timedelta(minutes=minutes)
+    trip = turn.snapshot["trip"]
+    if not trip["start_date"] <= start.date() <= trip["end_date"]:
+        raise DomainError(f"{fmt_day(start)} is outside this trip ({_trip_dates_text(trip)}).")
+    end = start + (leg["span_end"] - leg["span_start"])
+    return turn.propose(
+        f"**Reschedule Proposal**\n- Spot: {leg['title']}\n- From {fmt_when(leg['span_start'])} to {fmt_when(start)}",
+        action_type="RESCHEDULE_SPOT", title=f"Reschedule {leg['title'][:70]}", summary=f"{fmt_when(start)} to {end.astimezone(IST):%H:%M}",
+        target_leg_id=int(leg["leg_id"]), payload={"leg_id": int(leg["leg_id"]), "span_start": start.isoformat(), "span_end": end.isoformat()},
+    )
+
+
+def _do_finalize(turn: _Turn) -> dict[str, Any]:
+    r = turn.snapshot["readiness"]
+    if not r["quorum_met"]:
+        return turn.reply(f"**Not Ready to Confirm**\n- Approvals: {r['approve_count']} of {r['required_votes']} needed\n- Next: {r['next_step']}")
+    return turn.propose(
+        f"**Confirm Plan Approval**\n- Approvals: {r['approve_count']} of {r['required_votes']} needed\n- Confirm to lock in this plan",
+        action_type="FINALIZE_APPROVAL", title="Finalize Group Plan Approval", summary=f"{r['approve_count']} of {r['member_count']} members approved.",
+        proposal_id=int(turn.snapshot["active_proposal"]["proposal_id"]), payload={"itinerary_id": int(turn.itinerary["itinerary_id"])},
+    )
+
+
+def _do_weather(turn: _Turn, route: dict[str, Any]) -> dict[str, Any]:
+    trip = turn.snapshot["trip"]
+    named = places.find_known_city(turn.text)
+    city = places.DESTINATIONS[named]["name"] if named else ai_planner.trip_destination(trip, turn.itinerary)
+    if not city:
+        raise DomainError("Which city's weather would you like?")
+    start, end = (route["date"], route["date"]) if route["date"] else (trip["start_date"], trip["end_date"])
+    facts = weather.trip_weather(city, start, end)
+    if not facts:
+        raise DomainError(f"I couldn't get the weather for {city} just now. Please try again in a minute.")
+    pack = "warm layers for mornings and evenings" if facts["low_c"] < 15 else "light clothes and sun protection" if facts["high_c"] >= 30 else "light clothes and a thin jacket"
+    if facts["rain_mm"] >= 5:
+        pack += ", plus an umbrella"
+    basis = "Live forecast" if facts["is_forecast"] else "Too early for a forecast; this is what the same dates were like in an earlier year"
+    when = fmt_day(start) if start == end else f"{fmt_day(start)} to {fmt_day(end)}"
+    return turn.reply(
+        f"**{facts['city']} · {when}**\n- {facts['low_c']} to {facts['high_c']} C, {facts['rain_mm']:g} mm rain\n- Pack: {pack}\n- {basis}",
+        classification="WEATHER", action="WEATHER_REPORTED",
+    )
+
+
+def _do_vote(turn: _Turn, route: dict[str, Any]) -> dict[str, Any]:
+    proposal = turn.snapshot.get("active_proposal")
+    if not proposal:
+        raise DomainError("This plan isn't up for a vote yet. Say 'send for approval' to start one.")
+    res = vote_plan_in_chat(turn.conv_id, int(proposal["proposal_id"]), turn.user_id, route["choice"], reply_to_message_id=turn.message_id)
+    turn.events.extend(res["events"])
+    turn.refresh()
+    if res["agent_message"]:
+        return {"agent_message": res["agent_message"], "proposed_task": None, "plan_action": None, "audit": res["audit"], "events": turn.events}
+    r = turn.snapshot["readiness"]
+    return turn.reply(
+        f"**Vote Recorded · {route['choice'].title()}**\n- Approvals: {r['approve_count']} of {r['required_votes']} needed\n- Next: {r['next_step']}",
+        classification="GROUP_VOTE", action="VOTE_RECORDED",
+    )
+
+
+def _do_start_vote(turn: _Turn) -> dict[str, Any]:
+    res = propose_plan_in_chat(turn.conv_id, turn.user_id, reply_to_message_id=turn.message_id)
+    return {
+        "agent_message": res["agent_message"], "proposed_task": None, "plan_action": None, "audit": res["audit"], "events": turn.events + res["events"],
+    }
+
+
+def _do_status(turn: _Turn) -> dict[str, Any]:
+    if not turn.legs:
+        budget = turn.snapshot.get("group_budget_ceiling")
+        return turn.reply(
+            f"**Plan Status · Not Started**\n- Trip: {_trip_dates_text(turn.snapshot['trip'])}" + (f" | Budget: {_inr(budget)}" if budget else "")
+            + "\n- Next: Ask `@copilot plan a trip to <city>`"
+        )
+    r = turn.snapshot["readiness"]
+    body = _plan_reply(turn, f"· {turn.itinerary['status']}")
+    votes = f"- Votes: {r['approve_count']} of {r['required_votes']} needed | Tickets Held: {r['active_holds_count']}\n"
+    head, _, tail = body.rpartition("- Next:")
+    return turn.reply(f"{head}{votes}- Next:{tail}")
 
 
 def handle_plan_message(
@@ -459,557 +744,63 @@ def handle_plan_message(
     sender_name: str,
     explicit_invoke: bool,
 ) -> Optional[dict[str, Any]]:
-    """
-    Intercepts trip-plan-oriented messages (spots, tickets, acceptance, full plans).
-    Automatically links +New GROUP chats to a Trip when a planning intent is detected.
-    Returns None if the message is general chat or a standard human task assignment.
-    """
+    """Answer a planning message, or return None to leave it to the general assistant."""
     if conversation.get("kind") == "DIRECT":
         return None
-    conv_id = int(conversation["conversation_id"])
-    if not explicit_invoke and not _is_plan_followup(conv_id, message, sender_user_id):
+    turn = _Turn(conversation, message, int(sender_user_id))
+    if not explicit_invoke and not _is_plan_followup(turn.conv_id, message):
+        return None
+    # "Assign X to Arya" is a job for a person, not a change to the plan.
+    if re.search(r"\b(?:assign(?:ed)?\b.*\bto|responsible\s+for|owner\s+for|remind)\b", turn.text.lower()):
         return None
 
-    text = message.get("body") or ""
-    # Let normal human task assignments ("Assign X to Arya tomorrow") stay on chat_task flow
-    if re.search(r"\b(?:assign(?:ed)?\s+to|responsible\s+for|owner\s+for)\b", text.lower()):
+    linked = conversation.get("trip_id")
+    if linked:
+        turn.trip_id = int(linked)
+        turn.refresh()
+    history = _recent_user_text(turn.conv_id, turn.message_id)
+    route = _route(turn.text, turn.snapshot, history)
+    intent = route["intent"]
+    if intent == "OTHER":
         return None
-
-    trip_id = conversation.get("trip_id")
-    events: list[tuple[str, dict[str, Any]]] = []
-    if not trip_id:
-        probe = _detect_plan_intent_local(
-            text=text,
-            snapshot={"active_itinerary": None, "member_count": 1},
-            explicit_invoke=explicit_invoke,
-        )
-        if not probe:
+    if not linked:
+        # A chat becomes a trip only when someone asks for something a trip is needed for.
+        if intent not in ("DRAFT_PLAN", "UPDATE_DETAILS", "ADD_SPOT", "CHANGE_TRANSPORT", "WEATHER", "PLAN_STATUS"):
             return None
-        trip_id = trip_repo.ensure_trip_for_conversation(conversation, sender_user_id)
-        conversation["trip_id"] = trip_id
-        events.append(("conversation_updated", {"conversation_id": conv_id, "trip_id": trip_id}))
+        turn.trip_id = trip_repo.ensure_trip_for_conversation(conversation, turn.user_id)
+        conversation["trip_id"] = turn.trip_id
+        turn.events.append(("conversation_updated", {"conversation_id": turn.conv_id, "trip_id": turn.trip_id}))
+        turn.refresh()
 
-    trip_id = int(trip_id)
-    mode = conversation.get("agent_mode", "ACTIVE")
-
-    snapshot = itinerary_repo.get_trip_plan_snapshot(trip_id)
-    # Treat direct follow-up ("by plane") as explicit plan context for local detector
-    local_intent = _detect_plan_intent_local(text=text, snapshot=snapshot, explicit_invoke=True)
-    llm_intent = _detect_plan_intent_llm(text=text, snapshot=snapshot) if explicit_invoke or local_intent else None
-
-    intent_data = local_intent or llm_intent
-    if not intent_data:
-        return None
-    if llm_intent and local_intent and llm_intent.get("intent") == local_intent.get("intent"):
-        # Merge LLM structured fields with local matched entities
-        intent_data = {**llm_intent, **local_intent}
-
-    intent_name = intent_data["intent"]
-    active_itin = snapshot.get("active_itinerary")
-    member_count = max(1, int(snapshot.get("member_count") or 1))
-
-    # 1) Non-destructive: Draft Full Plan
-    if intent_name == "DRAFT_FULL_PLAN":
-        combined_prompt = _merge_recent_plan_prompt(conv_id, intent_data.get("prompt") or text)
-        draft_res = ai_planner.draft_itinerary_with_self_correction(
-            trip_id=trip_id,
-            user_id=sender_user_id,
-            prompt=combined_prompt,
-        )
-        itin = draft_res["itinerary"]
-        legs = draft_res.get("legs") or itin.get("legs") or []
-        refreshed = itinerary_repo.get_trip_plan_snapshot(trip_id)
-        budget_ceil = refreshed.get("group_budget_ceiling")
-        total_cost = sum(float(l.get("est_cost_inr") or 0) for l in legs)
-        leg_lines = "\n".join(f"- {l['kind']}: {l['title']} (INR {float(l.get('est_cost_inr') or 0):,.0f})" for l in legs[:4])
-        budget_part = f" | Budget: INR {float(budget_ceil):,.0f}" if budget_ceil else ""
-        reply = (
-            f"**Plan v{itin['version']} Drafted · {itin.get('summary') or 'Trip Plan'}**\n"
-            f"{leg_lines}\n"
-            f"- Total Est: INR {total_cost:,.0f} ({member_count} members{budget_part}) | Next: Send for approval"
-        )
-        audit = chat_task_repo.create_agent_audit(
-            conversation_id=conv_id,
-            trigger_message_id=int(message["message_id"]),
-            agent_mode=mode,
-            classification="PLAN_DRAFT",
-            summary=f"Drafted Plan v{itin['version']} with {len(legs)} legs.",
-            action_taken="PLAN_DRAFTED",
-            authorized_by_user_id=sender_user_id,
-        )
-        agent_msg = _post_agent_message(
-            conversation_id=conv_id,
-            body=reply,
-            message_type="PLAN_SUMMARY",
-            reply_to_message_id=int(message["message_id"]),
-            agent_metadata={
-                "classification": "PLAN_DRAFT",
-                "itinerary_id": int(itin["itinerary_id"]),
-                "trip_id": trip_id,
-                "audit_id": audit["audit_id"],
-            },
-            viewer_user_id=sender_user_id,
-        )
-        events.append(("itinerary_updated", {"conversation_id": conv_id, "trip_id": trip_id, "itinerary_id": itin["itinerary_id"]}))
-        return {"agent_message": agent_msg, "proposed_task": None, "plan_action": None, "audit": audit, "events": events}
-
-    # 1b) Update Dates / Budget on active trip & plan
-    if intent_name == "UPDATE_PLAN_DETAILS":
-        p_date = intent_data.get("parsed_date")
-        p_budget = intent_data.get("parsed_budget")
-        trip_repo.update_trip_preferences(
-            trip_id,
-            start_date=p_date.date() if p_date else None,
-            budget_ceiling=(round(float(p_budget) / max(1, member_count), 2) if p_budget else None),
-        )
-        refreshed = itinerary_repo.get_trip_plan_snapshot(trip_id)
-        ref_itin = refreshed.get("active_itinerary") or active_itin
-        total_cost = float((refreshed.get("readiness") or {}).get("total_cost_inr") or 0)
-        budget_ceil = refreshed.get("group_budget_ceiling")
-        lines = []
-        if p_date:
-            lines.append(f"- Travel Window: {p_date.strftime('%d %b %Y')} (4-day window updated)")
-        if budget_ceil:
-            status_lbl = "Within Budget" if total_cost <= float(budget_ceil) else "Over Budget"
-            lines.append(f"- Plan Cost: INR {total_cost:,.0f} vs Budget INR {float(budget_ceil):,.0f} ({status_lbl})")
-        else:
-            lines.append(f"- Plan Cost: INR {total_cost:,.0f} ({member_count} members)")
-        lines.append(f"- Next: {(refreshed.get('readiness') or {}).get('next_step', 'Send for approval')}")
-        reply = f"**Plan v{ref_itin['version']} Preferences Updated**\n" + "\n".join(lines)
-        audit = chat_task_repo.create_agent_audit(
-            conversation_id=conv_id,
-            trigger_message_id=int(message["message_id"]),
-            agent_mode=mode,
-            classification="PLAN_DRAFT",
-            summary="Updated trip dates and/or budget ceiling.",
-            action_taken="PLAN_PREFERENCES_UPDATED",
-            authorized_by_user_id=sender_user_id,
-        )
-        agent_msg = _post_agent_message(
-            conversation_id=conv_id,
-            body=reply,
-            message_type="PLAN_SUMMARY",
-            reply_to_message_id=int(message["message_id"]),
-            agent_metadata={"classification": "PLAN_STATUS", "trip_id": trip_id, "itinerary_id": int(ref_itin["itinerary_id"]) if ref_itin else None},
-            viewer_user_id=sender_user_id,
-        )
-        events.append(("itinerary_updated", {"conversation_id": conv_id, "trip_id": trip_id, "itinerary_id": int(ref_itin["itinerary_id"]) if ref_itin else None}))
-        return {"agent_message": agent_msg, "proposed_task": None, "plan_action": None, "audit": audit, "events": events}
-
-    # 2) Change transport mode (updates DRAFT immediately, or proposes confirmation if PROPOSED/APPROVED)
-    if intent_name == "CHANGE_TRANSPORT":
-        t_mode = intent_data.get("transport_mode") or ai_planner._infer_transport_mode(text)
-        dest = (snapshot.get("trip") or {}).get("title") or "Destination"
-        if active_itin:
-            for l in active_itin.get("legs") or []:
-                meta_dest = (l.get("supplier_meta") or {}).get("destination")
-                if meta_dest:
-                    dest = meta_dest
-                    break
-        base_dt = datetime(2026, 12, 18, 8, 0, tzinfo=timezone.utc)
-        if active_itin and active_itin.get("legs"):
-            first_leg = active_itin["legs"][0]
-            base_dt = _parse_iso_dt(str(first_leg.get("span_start"))) or base_dt
-        spec = ai_planner._build_transport_leg_spec(dest, t_mode, member_count, base_dt)
-        if not spec:
-            return None
-        transport_leg = next((l for l in (active_itin or {}).get("legs", []) if l.get("kind") in ("FLIGHT", "TRANSFER")), None)
-
-        if active_itin and active_itin.get("status") == "DRAFT":
-            if transport_leg:
-                itinerary_repo.update_leg(
-                    int(transport_leg["leg_id"]),
-                    {
-                        "kind": spec["kind"],
-                        "title": spec["title"],
-                        "est_cost_inr": spec["est_cost_inr"],
-                        "supplier_meta": spec["supplier_meta"],
-                    },
-                )
-            else:
-                p_ids = [int(m["user_id"]) for m in chat_repo.list_members(conv_id)]
-                itinerary_repo.add_leg_with_participants(
-                    itinerary_id=int(active_itin["itinerary_id"]),
-                    poi_id=None,
-                    slot_id=None,
-                    kind=spec["kind"],
-                    title=spec["title"],
-                    span_start=spec["start"],
-                    span_end=spec["end"],
-                    est_cost_inr=spec["est_cost_inr"],
-                    supplier_meta=spec["supplier_meta"],
-                    participant_ids=p_ids,
-                )
-            refreshed = itinerary_repo.get_trip_plan_snapshot(trip_id)
-            ref_itin = refreshed.get("active_itinerary") or active_itin
-            legs = ref_itin.get("legs") or []
-            total_cost = sum(float(l.get("est_cost_inr") or 0) for l in legs)
-            leg_lines = "\n".join(f"- {l['kind']}: {l['title']} (INR {float(l.get('est_cost_inr') or 0):,.0f})" for l in legs[:4])
-            reply = (
-                f"**Plan v{ref_itin['version']} Updated ({t_mode.title()})**\n"
-                f"{leg_lines}\n"
-                f"- Total Est: INR {total_cost:,.0f} ({member_count} members)"
-            )
-            audit = chat_task_repo.create_agent_audit(
-                conversation_id=conv_id,
-                trigger_message_id=int(message["message_id"]),
-                agent_mode=mode,
-                classification="PLAN_DRAFT",
-                summary=f"Updated transport to {t_mode} on DRAFT Plan v{ref_itin['version']}.",
-                action_taken="TRANSPORT_UPDATED",
-                authorized_by_user_id=sender_user_id,
-            )
-            agent_msg = _post_agent_message(
-                conversation_id=conv_id,
-                body=reply,
-                message_type="PLAN_SUMMARY",
-                reply_to_message_id=int(message["message_id"]),
-                agent_metadata={"classification": "PLAN_DRAFT", "itinerary_id": int(ref_itin["itinerary_id"]), "trip_id": trip_id, "audit_id": audit["audit_id"]},
-                viewer_user_id=sender_user_id,
-            )
-            events.append(("itinerary_updated", {"conversation_id": conv_id, "trip_id": trip_id, "itinerary_id": int(ref_itin["itinerary_id"])}))
-            return {"agent_message": agent_msg, "proposed_task": None, "plan_action": None, "audit": audit, "events": events}
-
-        if active_itin and active_itin.get("status") != "CONFIRMED":
-            plan_action = chat_plan_repo.create_plan_action(
-                conversation_id=conv_id,
-                source_message_id=int(message["message_id"]),
-                trip_id=trip_id,
-                itinerary_id=int(active_itin["itinerary_id"]),
-                target_leg_id=int(transport_leg["leg_id"]) if transport_leg else None,
-                action_type="CHANGE_TRANSPORT",
-                title=f"Switch transport to {spec['title'][:65]}",
-                summary=f"{spec['kind']} · INR {spec['est_cost_inr']:,.0f}",
-                payload={"kind": spec["kind"], "title": spec["title"], "est_cost_inr": spec["est_cost_inr"], "supplier_meta": spec["supplier_meta"], "span_start": spec["start"].isoformat(), "span_end": spec["end"].isoformat()},
-                requested_by_user_id=sender_user_id,
-            )
-            reply = (
-                f"**Transport Update Proposal**\n"
-                f"- New: {spec['title']} ({spec['kind']})\n"
-                f"- Est Cost: INR {spec['est_cost_inr']:,.0f} ({member_count} members)"
-            )
-            audit = chat_task_repo.create_agent_audit(
-                conversation_id=conv_id,
-                trigger_message_id=int(message["message_id"]),
-                agent_mode=mode,
-                classification="PLAN_ACTION",
-                summary=plan_action["title"],
-                action_taken="PLAN_ACTION_PROPOSED",
-            )
-            agent_msg = _post_agent_message(
-                conversation_id=conv_id,
-                body=reply,
-                message_type="AGENT_PROPOSAL",
-                reply_to_message_id=int(message["message_id"]),
-                agent_metadata={"classification": "PLAN_ACTION", "plan_action_id": plan_action["action_id"], "trip_id": trip_id, "audit_id": audit["audit_id"]},
-                viewer_user_id=sender_user_id,
-            )
-            chat_plan_repo.update_plan_action(plan_action["action_id"], {"source_message_id": int(agent_msg["message_id"])})
-            plan_action = chat_plan_repo.get_plan_action(plan_action["action_id"])
-            events.append(("plan_action_new", {"conversation_id": conv_id, "plan_action": plan_action}))
-            return {"agent_message": agent_msg, "proposed_task": None, "plan_action": plan_action, "audit": audit, "events": events}
-
-    # 3) Non-destructive: Plan Status Check
-    if intent_name == "PLAN_STATUS":
-        reply = _build_compact_plan_status_reply(snapshot)
-        audit = chat_task_repo.create_agent_audit(
-            conversation_id=conv_id,
-            trigger_message_id=int(message["message_id"]),
-            agent_mode=mode,
-            classification="PLAN_STATUS",
-            summary="Reported live plan readiness.",
-            action_taken="PLAN_STATUS_REPORTED",
-        )
-        agent_msg = _post_agent_message(
-            conversation_id=conv_id,
-            body=reply,
-            message_type="PLAN_SUMMARY",
-            reply_to_message_id=int(message["message_id"]),
-            agent_metadata={"classification": "PLAN_STATUS", "trip_id": trip_id, "itinerary_id": active_itin["itinerary_id"] if active_itin else None},
-            viewer_user_id=sender_user_id,
-        )
-        return {"agent_message": agent_msg, "proposed_task": None, "plan_action": None, "audit": audit, "events": events}
-
-    # 3) Start Group Acceptance Vote
-    if intent_name == "START_APPROVAL":
-        res = propose_plan_in_chat(conv_id, sender_user_id, reply_to_message_id=int(message["message_id"]))
-        return {
-            "agent_message": res["agent_message"],
-            "proposed_task": None,
-            "plan_action": None,
-            "audit": res["audit"],
-            "events": res["events"],
-        }
-
-    # 4) Cast Member Vote in Chat
-    if intent_name == "CAST_VOTE":
-        active_prop = snapshot.get("active_proposal")
-        if not active_prop:
-            # Start proposal first, then cast sender's vote
-            prop_res = propose_plan_in_chat(conv_id, sender_user_id, post_message=False)
-            active_prop = prop_res["proposal"]
-        choice = intent_data.get("choice") or "APPROVE"
-        res = vote_plan_in_chat(
-            conv_id,
-            int(active_prop["proposal_id"]),
-            sender_user_id,
-            choice,
-            reply_to_message_id=int(message["message_id"]),
-        )
-        return {
-            "agent_message": res["agent_message"],
-            "proposed_task": None,
-            "plan_action": None,
-            "audit": res["audit"],
-            "events": res["events"],
-        }
-
-    # 5) Finalize Group Approval (requires ALL group members accepted)
-    if intent_name == "FINALIZE_APPROVAL":
-        plan_action = chat_plan_repo.create_plan_action(
-            conversation_id=conv_id,
-            source_message_id=int(message["message_id"]),
-            trip_id=trip_id,
-            itinerary_id=int(active_itin["itinerary_id"]) if active_itin else None,
-            proposal_id=int(snapshot["active_proposal"]["proposal_id"]) if snapshot.get("active_proposal") else None,
-            action_type="FINALIZE_APPROVAL",
-            title="Finalize Group Plan Approval",
-            summary=f"Requires all {member_count}/{member_count} members to accept.",
-            payload={"itinerary_id": int(active_itin["itinerary_id"]) if active_itin else None},
-            requested_by_user_id=sender_user_id,
-        )
-        r = snapshot.get("readiness") or {}
-        reply = (
-            f"**Confirm Plan Approval**\n"
-            f"- Approvals: {r.get('approve_count', 0)}/{member_count} members\n"
-            f"- Action: Click **Confirm & Apply** once all members accept"
-        )
-        audit = chat_task_repo.create_agent_audit(
-            conversation_id=conv_id,
-            trigger_message_id=int(message["message_id"]),
-            agent_mode=mode,
-            classification="PLAN_ACTION",
-            summary="Proposed plan approval finalization.",
-            action_taken="PLAN_ACTION_PROPOSED",
-        )
-        agent_msg = _post_agent_message(
-            conversation_id=conv_id,
-            body=reply,
-            message_type="AGENT_PROPOSAL",
-            reply_to_message_id=int(message["message_id"]),
-            agent_metadata={"classification": "PLAN_ACTION", "plan_action_id": plan_action["action_id"], "trip_id": trip_id},
-            viewer_user_id=sender_user_id,
-        )
-        chat_plan_repo.update_plan_action(plan_action["action_id"], {"source_message_id": int(agent_msg["message_id"])})
-        plan_action = chat_plan_repo.get_plan_action(plan_action["action_id"])
-        events.append(("plan_action_new", {"conversation_id": conv_id, "plan_action": plan_action}))
-        return {"agent_message": agent_msg, "proposed_task": None, "plan_action": plan_action, "audit": audit, "events": events}
-
-    # 6) Mutating Plan Actions -> Create PENDING_CONFIRMATION card
-    if intent_name == "ADD_SPOT":
-        poi = intent_data.get("poi_match")
-        if not poi and intent_data.get("poi_id"):
-            poi = next((p for p in inventory_repo.search_pois_and_slots("", min_seats=1) if int(p["poi_id"]) == int(intent_data["poi_id"])), None)
-        slots = poi.get("available_slots", []) if poi else []
-        chosen_slot = None
-        if slots:
-            if intent_data.get("slot_id"):
-                chosen_slot = next((s for s in slots if int(s["slot_id"]) == int(intent_data["slot_id"])), slots[0])
-            elif "sunset" in text.lower() or "evening" in text.lower():
-                chosen_slot = next((s for s in slots if "sunset" in s["circuit"].lower() or "16:00" in str(s["window_start"])), slots[0])
-            else:
-                chosen_slot = slots[0]
-
-        if chosen_slot:
-            span_start = _parse_iso_dt(str(chosen_slot["window_start"]))
-            span_end = _parse_iso_dt(str(chosen_slot["window_end"]))
-            title = f"{poi['name']} — {chosen_slot['circuit']}"[:170]
-            kind = "ATTRACTION"
-            est_cost = float(chosen_slot["price_inr"]) * member_count
-        else:
-            t_start, t_end = _parse_time_hint(text)
-            span_start = _parse_iso_dt(intent_data.get("span_start_iso")) or t_start or (datetime.now(timezone.utc) + timedelta(days=2)).replace(hour=10, minute=0, second=0, microsecond=0)
-            span_end = _parse_iso_dt(intent_data.get("span_end_iso")) or t_end or (span_start + timedelta(hours=2))
-            cleaned = re.sub(r"@copilot|@agent|\b(add|to|the|plan|please|visit|spot|include)\b", " ", text, flags=re.IGNORECASE)
-            cleaned = " ".join(cleaned.split()).strip(" .,-")
-            title = (intent_data.get("title") or (poi["name"] if poi else cleaned) or "Custom Spot")[:170]
-            kind = intent_data.get("kind") or ("TRANSFER" if any(k in text.lower() for k in ("train", "car", "cab", "bus", "transfer")) else "HOTEL" if any(k in text.lower() for k in ("hotel", "stay", "resort")) else "ATTRACTION")
-            est_cost = float(intent_data.get("est_cost_inr") or 0.0)
-
-        hold_tickets = bool(intent_data.get("hold_tickets") and chosen_slot)
-        payload = {
-            "kind": kind,
-            "title": title,
-            "span_start": span_start.isoformat() if span_start else None,
-            "span_end": span_end.isoformat() if span_end else None,
-            "est_cost_inr": est_cost,
-            "seats": member_count,
-            "hold_tickets": hold_tickets,
-        }
-        plan_action = chat_plan_repo.create_plan_action(
-            conversation_id=conv_id,
-            source_message_id=int(message["message_id"]),
-            trip_id=trip_id,
-            itinerary_id=int(active_itin["itinerary_id"]) if active_itin else None,
-            poi_id=int(poi["poi_id"]) if poi else None,
-            slot_id=int(chosen_slot["slot_id"]) if chosen_slot else None,
-            action_type="ADD_SPOT",
-            title=f"Add {title[:80]}",
-            summary=f"{kind} · {_fmt_dt(span_start)} -> {_fmt_dt(span_end)}",
-            payload=payload,
-            requested_by_user_id=sender_user_id,
-        )
-        slot_line = (
-            f"\n- Tickets: Hold {member_count} seats ({chosen_slot['seats_remaining']} left)"
-            if chosen_slot
-            else ""
-        )
-        reply = (
-            f"**Add Spot Proposal**\n"
-            f"- Place: {title}\n"
-            f"- Time: {_fmt_dt(span_start)} | Est: INR {est_cost:,.0f}{slot_line}"
-        )
-
-    elif intent_name == "HOLD_TICKETS":
-        poi = intent_data.get("poi_match")
-        slots = poi.get("available_slots", []) if poi else inventory_repo.list_slots()
-        chosen_slot = slots[0] if slots else None
-        if not chosen_slot:
-            reply = "**No Ticket Slots Found**\n- Ask `@copilot plan status` or specify a monument/city."
-            agent_msg = _post_agent_message(conversation_id=conv_id, body=reply, reply_to_message_id=int(message["message_id"]), viewer_user_id=sender_user_id)
-            return {"agent_message": agent_msg, "proposed_task": None, "plan_action": None, "audit": None, "events": events}
-        seats = int(intent_data.get("seats") or member_count)
-        est_cost = float(chosen_slot["price_inr"]) * seats
-        matched_leg = next((l for l in (active_itin or {}).get("legs", []) if int(l.get("slot_id") or 0) == int(chosen_slot["slot_id"])), None)
-        plan_action = chat_plan_repo.create_plan_action(
-            conversation_id=conv_id,
-            source_message_id=int(message["message_id"]),
-            trip_id=trip_id,
-            itinerary_id=int(active_itin["itinerary_id"]) if active_itin else None,
-            target_leg_id=int(matched_leg["leg_id"]) if matched_leg else None,
-            poi_id=int(chosen_slot["poi_id"]),
-            slot_id=int(chosen_slot["slot_id"]),
-            action_type="HOLD_TICKETS",
-            title=f"Hold {seats} tickets · {chosen_slot['poi_name'][:60]}",
-            summary=f"{chosen_slot['circuit']} · INR {est_cost:,.0f}",
-            payload={"seats": seats, "est_cost_inr": est_cost},
-            requested_by_user_id=sender_user_id,
-        )
-        reply = (
-            f"**Ticket Hold Proposal**\n"
-            f"- Spot: {chosen_slot['poi_name']} ({chosen_slot['circuit']})\n"
-            f"- Seats: {seats} ({chosen_slot.get('seats_remaining', '?')} left) | Cost: INR {est_cost:,.0f}"
-        )
-
-    elif intent_name == "RELEASE_TICKETS":
-        hold = intent_data.get("hold")
-        if not hold:
-            reply = "**No Active Ticket Holds**\n- There are no held tickets to release."
-            agent_msg = _post_agent_message(conversation_id=conv_id, body=reply, reply_to_message_id=int(message["message_id"]), viewer_user_id=sender_user_id)
-            return {"agent_message": agent_msg, "proposed_task": None, "plan_action": None, "audit": None, "events": events}
-        plan_action = chat_plan_repo.create_plan_action(
-            conversation_id=conv_id,
-            source_message_id=int(message["message_id"]),
-            trip_id=trip_id,
-            itinerary_id=int(active_itin["itinerary_id"]) if active_itin else None,
-            hold_id=int(hold["hold_id"]),
-            slot_id=int(hold["slot_id"]),
-            action_type="RELEASE_TICKETS",
-            title=f"Release {hold['seats']} tickets · {hold.get('poi_name', 'Slot')}",
-            summary=f"Hold #{hold['hold_id']}",
-            payload={"hold_id": int(hold["hold_id"]), "seats": int(hold["seats"])},
-            requested_by_user_id=sender_user_id,
-        )
-        reply = (
-            f"**Release Ticket Hold**\n"
-            f"- Hold #{hold['hold_id']}: {hold.get('poi_name', 'Ticket')} ({hold['seats']} seats)"
-        )
-
-    elif intent_name == "REMOVE_SPOT":
-        leg = intent_data.get("leg")
-        if not leg and intent_data.get("leg_id"):
-            leg = next((l for l in (active_itin or {}).get("legs", []) if int(l["leg_id"]) == int(intent_data["leg_id"])), None)
-        if not leg:
-            reply = "**Spot Not Found**\n- Specify which leg/spot in the active plan to remove."
-            agent_msg = _post_agent_message(conversation_id=conv_id, body=reply, reply_to_message_id=int(message["message_id"]), viewer_user_id=sender_user_id)
-            return {"agent_message": agent_msg, "proposed_task": None, "plan_action": None, "audit": None, "events": events}
-        plan_action = chat_plan_repo.create_plan_action(
-            conversation_id=conv_id,
-            source_message_id=int(message["message_id"]),
-            trip_id=trip_id,
-            itinerary_id=int(leg["itinerary_id"]),
-            target_leg_id=int(leg["leg_id"]),
-            action_type="REMOVE_SPOT",
-            title=f"Remove {leg['title'][:75]}",
-            summary=f"{leg['kind']} · INR {float(leg.get('est_cost_inr') or 0):,.0f}",
-            payload={"leg_id": int(leg["leg_id"]), "title": leg["title"]},
-            requested_by_user_id=sender_user_id,
-        )
-        reply = (
-            f"**Remove Spot Proposal**\n"
-            f"- Spot: {leg['title']} ({leg['kind']})\n"
-            f"- Impact: Frees schedule slot & any linked ticket hold"
-        )
-
-    elif intent_name == "RESCHEDULE_SPOT":
-        leg = intent_data.get("leg")
-        if not leg and intent_data.get("leg_id"):
-            leg = next((l for l in (active_itin or {}).get("legs", []) if int(l["leg_id"]) == int(intent_data["leg_id"])), None)
-        if not leg:
-            reply = "**Spot Not Found**\n- Specify which leg/spot in the active plan to reschedule."
-            agent_msg = _post_agent_message(conversation_id=conv_id, body=reply, reply_to_message_id=int(message["message_id"]), viewer_user_id=sender_user_id)
-            return {"agent_message": agent_msg, "proposed_task": None, "plan_action": None, "audit": None, "events": events}
-        cur_start = _parse_iso_dt(str(leg.get("span_start"))) or datetime.now(timezone.utc)
-        cur_end = _parse_iso_dt(str(leg.get("span_end"))) or (cur_start + timedelta(hours=2))
-        duration = max(timedelta(hours=1), cur_end - cur_start)
-        new_start, _ = _parse_time_hint(text, base_dt=cur_start)
-        if intent_data.get("span_start_iso"):
-            new_start = _parse_iso_dt(intent_data["span_start_iso"]) or new_start
-        if not new_start:
-            shift_m = re.search(r"(\d+)\s*(?:hour|hr|hrs)", text.lower())
-            shift_h = int(shift_m.group(1)) if shift_m else 2
-            new_start = cur_start + timedelta(hours=shift_h)
-        new_end = _parse_iso_dt(intent_data.get("span_end_iso")) or (new_start + duration)
-        plan_action = chat_plan_repo.create_plan_action(
-            conversation_id=conv_id,
-            source_message_id=int(message["message_id"]),
-            trip_id=trip_id,
-            itinerary_id=int(leg["itinerary_id"]),
-            target_leg_id=int(leg["leg_id"]),
-            action_type="RESCHEDULE_SPOT",
-            title=f"Reschedule {leg['title'][:70]}",
-            summary=f"{_fmt_dt(new_start)} -> {_fmt_dt(new_end)}",
-            payload={"leg_id": int(leg["leg_id"]), "span_start": new_start.isoformat(), "span_end": new_end.isoformat()},
-            requested_by_user_id=sender_user_id,
-        )
-        reply = (
-            f"**Reschedule Proposal**\n"
-            f"- Spot: {leg['title']}\n"
-            f"- New Time: {_fmt_dt(new_start)} -> {_fmt_dt(new_end)}"
-        )
-    else:
-        return None
-
-    audit = chat_task_repo.create_agent_audit(
-        conversation_id=conv_id,
-        trigger_message_id=int(message["message_id"]),
-        agent_mode=mode,
-        classification="PLAN_ACTION",
-        summary=plan_action["title"],
-        action_taken="PLAN_ACTION_PROPOSED",
-    )
-    agent_msg = _post_agent_message(
-        conversation_id=conv_id,
-        body=reply,
-        message_type="AGENT_PROPOSAL",
-        reply_to_message_id=int(message["message_id"]),
-        agent_metadata={"classification": "PLAN_ACTION", "plan_action_id": plan_action["action_id"], "trip_id": trip_id, "audit_id": audit["audit_id"]},
-        viewer_user_id=sender_user_id,
-    )
-    chat_plan_repo.update_plan_action(plan_action["action_id"], {"source_message_id": int(agent_msg["message_id"])})
-    plan_action = chat_plan_repo.get_plan_action(plan_action["action_id"])
-    events.append(("plan_action_new", {"conversation_id": conv_id, "plan_action": plan_action}))
-    return {"agent_message": agent_msg, "proposed_task": None, "plan_action": plan_action, "audit": audit, "events": events}
+    try:
+        if intent == "DRAFT_PLAN":
+            return _do_draft(turn)
+        if intent == "UPDATE_DETAILS":
+            return _do_update_details(turn)
+        if intent == "CHANGE_TRANSPORT":
+            return _do_change_transport(turn, route)
+        if intent == "ADD_SPOT":
+            return _do_add(turn, route)
+        if intent == "HOLD_TICKETS":
+            return _do_hold(turn, route)
+        if intent == "RELEASE_TICKETS":
+            return _do_release(turn)
+        if intent == "REMOVE_SPOT":
+            return _do_remove(turn, route)
+        if intent == "RESCHEDULE_SPOT":
+            return _do_reschedule(turn, route)
+        if intent == "START_APPROVAL":
+            return _do_start_vote(turn)
+        if intent == "CAST_VOTE":
+            return _do_vote(turn, route)
+        if intent == "FINALIZE_APPROVAL":
+            return _do_finalize(turn)
+        if intent == "WEATHER":
+            return _do_weather(turn, route)
+        return _do_status(turn)
+    except (DomainError, ConflictError, NotFoundError) as exc:
+        # A refusal is an answer: say why, in the chat.
+        return turn.reply(f"**I Couldn't Do That**\n- {exc.message}", action="REFUSED")
 
 
 def respond_to_plan_action(
@@ -1038,7 +829,7 @@ def respond_to_plan_action(
     is_privileged = chat_permission_service.get_role_rank(member.get("role")) >= chat_permission_service.ROLE_RANK["MODERATOR"]
     is_requester = action.get("requested_by_user_id") and int(action["requested_by_user_id"]) == int(actor_user_id)
     if not (is_privileged or is_requester):
-        raise DomainError("Only group Owners/Admins/Moderators or the requester can confirm this plan action.")
+        raise DomainError("Only a group owner, admin, moderator or the person who asked can confirm this.", 403)
 
     if action["status"] != "PENDING_CONFIRMATION":
         raise ConflictError(f"Plan action was already {action['status'].lower()}.")
@@ -1079,16 +870,18 @@ def respond_to_plan_action(
             if itin and itin.get("status") == "CONFIRMED":
                 raise ConflictError("Cannot add spots to an already CONFIRMED itinerary.")
 
-            s_start = span_start or _parse_iso_dt(payload.get("span_start")) or (datetime.now(timezone.utc) + timedelta(days=2)).replace(hour=10, minute=0, second=0, microsecond=0)
+            trip = trip_repo.get_trip_detail(trip_id)["trip"]
+            s_start = span_start or _parse_iso_dt(payload.get("span_start")) or at_ist(trip["start_date"], time(10, 0))
             s_end = span_end or _parse_iso_dt(payload.get("span_end")) or (s_start + timedelta(hours=2))
             if s_end <= s_start:
-                s_end = s_start + timedelta(hours=2)
-            dur = s_end - s_start
+                raise DomainError("The end time must be after the start time.")
+            if not trip["start_date"] <= s_start.astimezone(IST).date() <= trip["end_date"]:
+                raise DomainError("That time is outside the trip dates.")
+            if action.get("slot_id") and (s_start != _parse_iso_dt(payload["span_start"]) or s_end != _parse_iso_dt(payload["span_end"])):
+                raise ConflictError("These tickets are for a fixed time, so the time can't be changed.")
 
-            p_ids = [int(m["user_id"]) for m in chat_repo.list_members(conv_id)]
-            attempts = 0
-            while True:
-                attempts += 1
+            p_ids = [int(m["user_id"]) for m in trip_repo.get_trip_detail(trip_id)["members"]]
+            for attempt in range(1, 5):
                 try:
                     created_leg = itinerary_repo.add_leg_with_participants(
                         itinerary_id=int(itin_id),
@@ -1099,16 +892,19 @@ def respond_to_plan_action(
                         span_start=s_start,
                         span_end=s_end,
                         est_cost_inr=float(payload.get("est_cost_inr") or 0.0),
-                        supplier_meta={"source_plan_action_id": action_id},
+                        supplier_meta={**(payload.get("supplier_meta") or {}), "source_plan_action_id": action_id},
                         participant_ids=p_ids,
                     )
                     break
-                except psycopg.Error as exc:
-                    if getattr(exc, "sqlstate", None) == "23P01" and auto_resolve_conflict and attempts < 4:
-                        s_start = s_start + timedelta(hours=3)
-                        s_end = s_start + dur
-                        continue
-                    raise
+                except psycopg.errors.ExclusionViolation:
+                    # Something else took that time since the card was made. Untimed activities can move; tickets cannot.
+                    if action.get("slot_id") or not auto_resolve_conflict or attempt == 4:
+                        raise
+                    legs = itinerary_repo.get_itinerary(int(itin_id))["legs"]
+                    free = ai_planner._first_gap(legs, ai_planner.plan_windows(trip, legs), s_start, s_end - s_start)
+                    if not free:
+                        raise
+                    s_start, s_end = free, free + (s_end - s_start)
 
             want_hold = hold_tickets if hold_tickets is not None else bool(payload.get("hold_tickets"))
             if want_hold and action.get("slot_id"):
@@ -1136,36 +932,9 @@ def respond_to_plan_action(
             events.append(("hold_updated", {"conversation_id": conv_id, "trip_id": trip_id}))
 
         elif atype == "CHANGE_TRANSPORT":
-            leg_id = action.get("target_leg_id")
-            if leg_id:
-                updated_leg = itinerary_repo.update_leg(
-                    int(leg_id),
-                    {
-                        "kind": payload.get("kind") or "TRANSFER",
-                        "title": payload.get("title") or action["title"],
-                        "est_cost_inr": float(payload.get("est_cost_inr") or 0.0),
-                        "supplier_meta": payload.get("supplier_meta") or {},
-                    },
-                )
-            else:
-                itin_id = int(action["itinerary_id"])
-                s_start = _parse_iso_dt(payload.get("span_start")) or datetime.now(timezone.utc)
-                s_end = _parse_iso_dt(payload.get("span_end")) or (s_start + timedelta(hours=3))
-                p_ids = [int(m["user_id"]) for m in chat_repo.list_members(conv_id)]
-                updated_leg = itinerary_repo.add_leg_with_participants(
-                    itinerary_id=itin_id,
-                    poi_id=None,
-                    slot_id=None,
-                    kind=payload.get("kind") or "TRANSFER",
-                    title=payload.get("title") or action["title"],
-                    span_start=s_start,
-                    span_end=s_end,
-                    est_cost_inr=float(payload.get("est_cost_inr") or 0.0),
-                    supplier_meta=payload.get("supplier_meta") or {},
-                    participant_ids=p_ids,
-                )
+            updated_itin = ai_planner.change_transport(trip_id, int(action["itinerary_id"]), payload["mode"])
             updated_action = chat_plan_repo.get_plan_action(action_id)
-            events.append(("itinerary_updated", {"conversation_id": conv_id, "trip_id": trip_id, "leg": updated_leg}))
+            events.append(("itinerary_updated", {"conversation_id": conv_id, "trip_id": trip_id, "itinerary_id": int(updated_itin["itinerary_id"])}))
 
         elif atype == "RESCHEDULE_SPOT":
             leg_id = int(action.get("target_leg_id") or payload.get("leg_id"))
@@ -1244,6 +1013,7 @@ def propose_plan_in_chat(
     refreshed = itinerary_repo.get_trip_plan_snapshot(trip_id)
     full_prop = next((p for p in refreshed.get("proposals", []) if int(p["proposal_id"]) == int(prop["proposal_id"])), prop)
     m_cnt = refreshed.get("member_count", 1)
+    version = (refreshed.get("active_itinerary") or {}).get("version", "")
     approve_cnt = full_prop.get("approve_count", 0)
 
     audit = chat_task_repo.create_agent_audit(
@@ -1260,8 +1030,8 @@ def propose_plan_in_chat(
         agent_msg = _post_agent_message(
             conversation_id=conversation_id,
             body=(
-                f"**Group Acceptance Open · Plan #{target_itin_id}**\n"
-                f"- Approvals: {approve_cnt}/{m_cnt} members (all members must accept to proceed)\n"
+                f"**Group Vote Open · Plan v{version}**\n"
+                f"- Approvals: {approve_cnt} of {refreshed['readiness']['required_votes']} needed ({m_cnt} members can vote)\n"
                 f"- Click **Approve** or **Reject** below"
             ),
             message_type="PLAN_SUMMARY",
@@ -1303,14 +1073,8 @@ def vote_plan_in_chat(
     r = snapshot.get("readiness") or {}
     m_cnt = r.get("member_count", 1)
     app_cnt = r.get("approve_count", 0)
-    rej_cnt = r.get("reject_count", 0)
 
     voter_name = (member or {}).get("full_name") or "Member"
-    status_line = (
-        "All members accepted — ready to click **Confirm Plan**!"
-        if r.get("all_members_accepted")
-        else (f"Blocked by {rej_cnt} rejection(s)" if rej_cnt > 0 else f"Waiting on {max(0, m_cnt - app_cnt)} more member(s)")
-    )
     audit = chat_task_repo.create_agent_audit(
         conversation_id=conversation_id,
         trigger_message_id=reply_to_message_id,
@@ -1320,15 +1084,15 @@ def vote_plan_in_chat(
         action_taken="VOTE_RECORDED",
         authorized_by_user_id=actor_user_id,
     )
-    # Only post a chat message when everyone accepted or someone rejected (avoid vote-spamming chat)
+    # Only post when enough members approved or someone rejected, so votes don't flood the chat
     agent_msg = None
-    if r.get("all_members_accepted") or choice == "REJECT":
+    if (r.get("quorum_met") and choice == "APPROVE") or choice == "REJECT":
         agent_msg = _post_agent_message(
             conversation_id=conversation_id,
             body=(
                 f"**Vote Recorded · {voter_name}: {choice}**\n"
-                f"- Approvals: {app_cnt}/{m_cnt} members\n"
-                f"- Status: {status_line}"
+                f"- Approvals: {app_cnt} of {r['required_votes']} needed\n"
+                f"- Next: {r['next_step']}"
             ),
             message_type="PLAN_SUMMARY",
             reply_to_message_id=reply_to_message_id,
@@ -1363,11 +1127,8 @@ def finalize_plan_in_chat(
         raise NotFoundError("No itinerary found for this trip.")
 
     r = snapshot.get("readiness") or {}
-    if not r.get("all_members_accepted"):
-        raise ConflictError(
-            f"All {r.get('member_count', 1)} group members must accept the plan before proceeding "
-            f"({r.get('approve_count', 0)}/{r.get('member_count', 1)} approved)."
-        )
+    if not r.get("quorum_met"):
+        raise ConflictError(f"{r.get('approve_count', 0)} of the {r.get('required_votes', 1)} approvals needed are in. {r.get('next_step', '')}")
 
     approved = voting_repo.approve_itinerary(int(target_itin_id))
     audit = chat_task_repo.create_agent_audit(
@@ -1375,16 +1136,16 @@ def finalize_plan_in_chat(
         trigger_message_id=None,
         agent_mode=conv.get("agent_mode", "ACTIVE"),
         classification="GROUP_VOTE",
-        summary=f"Itinerary #{target_itin_id} approved unanimously ({r['approve_count']}/{r['member_count']}).",
+        summary=f"Itinerary #{target_itin_id} approved ({r['approve_count']} of {r['member_count']} members).",
         action_taken="ITINERARY_APPROVED",
         authorized_by_user_id=actor_user_id,
     )
     agent_msg = _post_agent_message(
         conversation_id=conversation_id,
         body=(
-            f"**Plan Approved · {r['approve_count']}/{r['member_count']} Accepted**\n"
-            f"- Itinerary #{target_itin_id} is now APPROVED\n"
-            f"- Next: Proceed to booking & payment"
+            f"**Plan Approved · {r['approve_count']} of {r['member_count']} Members**\n"
+            f"- The plan is locked in\n"
+            f"- Next: Pay your share or book in Bookings"
         ),
         message_type="PLAN_SUMMARY",
         agent_metadata={"classification": "ITINERARY_APPROVED", "itinerary_id": int(target_itin_id), "trip_id": trip_id, "audit_id": audit["audit_id"]},

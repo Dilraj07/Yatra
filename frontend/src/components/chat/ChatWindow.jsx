@@ -23,24 +23,17 @@ import {
 } from 'lucide-react';
 import { chatApi } from '../../api/chatApi';
 import LatexText from '../LatexText';
+import { dayKey, fmtDay, fmtTime, plainText, statusLabel } from '../../utils/format';
 import ChatComposer from './ChatComposer';
 
-function formatClock(iso) {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-}
+const formatClock = fmtTime;
 
 function formatDateHeading(iso) {
   if (!iso) return '';
-  const d = new Date(iso);
-  const now = new Date();
-  if (d.toDateString() === now.toDateString()) return 'Today';
-  const yest = new Date(now);
-  yest.setDate(yest.getDate() - 1);
-  if (d.toDateString() === yest.toDateString()) return 'Yesterday';
-  return d.toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' });
+  const day = dayKey(iso);
+  if (day === dayKey()) return 'Today';
+  if (day === dayKey(new Date(Date.now() - 86400000))) return 'Yesterday';
+  return fmtDay(iso);
 }
 
 function MessageAttachment({ attachment }) {
@@ -273,6 +266,7 @@ export default function ChatWindow({
             <button
               type="button"
               onClick={onBackMobile}
+              aria-label="Back to chats"
               className="md:hidden p-1.5 rounded-full hover:bg-surface-soft text-black"
             >
               <ArrowLeft className="w-4 h-4" />
@@ -451,7 +445,7 @@ export default function ChatWindow({
             <Pin className="w-3.5 h-3.5 text-black/60 shrink-0" />
             <span className="font-semibold text-black shrink-0">Pinned:</span>
             <span className="text-black/70 truncate">
-              {pinnedList[pinnedList.length - 1].body}
+              {plainText(pinnedList[pinnedList.length - 1].body)}
             </span>
           </div>
           <span className="text-[11px] text-black/50 shrink-0 ml-2">
@@ -484,7 +478,7 @@ export default function ChatWindow({
         )}
         {messages.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center text-xs text-black/55 px-6">
-            <p>Start the discussion below, or type <strong>@copilot</strong> to propose a task.</p>
+            <p>Start the discussion below, or ask the trip assistant, for example: <strong>@copilot plan a 3 day trip under ₹60,000</strong></p>
           </div>
         ) : (
           messages.map((msg) => {
@@ -548,7 +542,7 @@ export default function ChatWindow({
                         className="w-full text-left mb-1.5 px-2.5 py-1 rounded-lg border-l-2 border-black/40 bg-white/75 text-black/85 text-xs"
                       >
                         <p className="font-semibold text-[11px]">{msg.reply_preview.sender_name}</p>
-                        <p className="truncate text-[11px] opacity-80">{msg.reply_preview.body}</p>
+                        <p className="truncate text-[11px] opacity-80">{plainText(msg.reply_preview.body)}</p>
                       </button>
                     )}
 
@@ -631,8 +625,8 @@ export default function ChatWindow({
                         return (
                           <div className="mt-2 p-2.5 rounded-xl border border-hairline bg-white space-y-2">
                             <div className="flex items-center justify-between gap-2">
-                              <span className="text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-pill bg-surface-soft border border-hairline">
-                                {pa.action_type.replace('_', ' ')}
+                              <span className="text-[11px] font-semibold px-2 py-0.5 rounded-pill bg-surface-soft border border-hairline">
+                                {statusLabel(pa.action_type)}
                               </span>
                               <span
                                 className={`text-[10px] font-bold px-2 py-0.5 rounded-pill border ${
@@ -643,7 +637,7 @@ export default function ChatWindow({
                                     : 'bg-white border-black text-black'
                                 }`}
                               >
-                                {pa.status === 'PENDING_CONFIRMATION' ? 'Awaiting Confirm' : pa.status}
+                                {statusLabel(pa.status)}
                               </span>
                             </div>
                             {isPending && (
@@ -685,18 +679,18 @@ export default function ChatWindow({
                               (p) => Number(p.proposal_id) === Number(meta.proposal_id)
                             ) || planSnapshot?.active_proposal;
                           const r = planSnapshot?.readiness || {};
-                          const memberCnt = r.member_count || members.length || 1;
-                          const appCnt = prop ? prop.approve_count ?? r.approve_count ?? 0 : r.approve_count ?? 0;
+                          const appCnt = prop?.approve_count ?? r.approve_count ?? 0;
+                          const needed = r.required_votes || 1;
                           const votes = prop?.votes || [];
                           const myVote = votes.find((v) => Number(v.user_id) === Number(currentUserId))?.choice;
-                          const allAccepted = r.all_members_accepted || (appCnt >= memberCnt && (r.reject_count || 0) === 0);
+                          const enough = Boolean(r.quorum_met);
                           const isApproved = r.itinerary_status === 'APPROVED' || r.itinerary_status === 'CONFIRMED';
                           return (
                             <div className="mt-2 p-2.5 rounded-xl border border-hairline bg-white space-y-2">
                               <div className="flex items-center justify-between text-[11px] font-semibold text-black">
-                                <span>Group Acceptance ({appCnt}/{memberCnt})</span>
+                                <span>{appCnt} of {needed} approvals</span>
                                 <span className="text-[10px] text-black/60">
-                                  {isApproved ? 'APPROVED' : allAccepted ? 'Ready to confirm' : 'All members needed'}
+                                  {isApproved ? statusLabel(r.itinerary_status) : enough ? 'Enough to finish the vote' : `${needed - appCnt} more needed`}
                                 </span>
                               </div>
                               {(votes.length > 0 || members.length > 0) && (
@@ -714,7 +708,7 @@ export default function ChatWindow({
                                             : 'bg-surface-soft border-hairline text-black/55'
                                         }`}
                                       >
-                                        {m.full_name?.split(' ')[0]}: {v ? (v.choice === 'APPROVE' ? 'OK' : v.choice) : 'Pending'}
+                                        {m.full_name?.split(' ')[0]}: {v ? statusLabel(v.choice).toLowerCase() : 'not voted'}
                                       </span>
                                     );
                                   })}
@@ -744,13 +738,13 @@ export default function ChatWindow({
                                     <ThumbsDown className="w-3 h-3" />
                                     <span>{myVote === 'REJECT' ? 'Rejected' : 'Reject'}</span>
                                   </button>
-                                  {allAccepted && (
+                                  {enough && (
                                     <button
                                       type="button"
                                       onClick={() => onFinalizePlan?.(meta.itinerary_id)}
                                       className="px-2.5 py-1 rounded-pill bg-block-lime border border-hairline text-[11px] font-bold text-black ml-auto"
                                     >
-                                      Confirm Plan
+                                      Finish vote
                                     </button>
                                   )}
                                 </div>
@@ -768,7 +762,7 @@ export default function ChatWindow({
                                   onClick={() => onPayPlan?.(meta.itinerary_id)}
                                   className="px-3 py-1.5 rounded-pill bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold"
                                 >
-                                  Pay &amp; Book (INR {Number(r.total_cost_inr || 0).toLocaleString()})
+                                  Pay what is left and book
                                 </button>
                               </div>
                             );
@@ -789,7 +783,7 @@ export default function ChatWindow({
                                 onClick={() => onProposePlan?.(meta.itinerary_id)}
                                 className="px-2.5 py-1 rounded-pill bg-black text-white text-[11px] font-semibold"
                               >
-                                Send for Approval
+                                Start vote
                               </button>
                             </div>
                           );
@@ -805,7 +799,7 @@ export default function ChatWindow({
                             onClick={() => onSetThreadRootId(msg.message_id)}
                             className="font-semibold text-black hover:underline"
                           >
-                            {msg.thread_reply_count} replies
+                            {msg.thread_reply_count} {Number(msg.thread_reply_count) === 1 ? 'reply' : 'replies'}
                           </button>
                         )}
                         {!msg.is_deleted && (

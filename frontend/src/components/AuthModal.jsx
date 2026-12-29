@@ -62,7 +62,7 @@ function ClerkAuthTab({
                 onClick={onSwitchDemo}
                 className="btn-secondary text-xs py-2 px-3"
               >
-                Use Email / Quick
+                Use email instead
               </button>
             </>
           )}
@@ -81,6 +81,12 @@ function ClerkAuthTab({
 
   return (
     <div className="space-y-3">
+      <p className="text-xs text-black/70 bg-surface-soft border border-hairline rounded-lg p-3">
+        Demo accounts (@yatra.local) don't work in this form.{' '}
+        <button type="button" onClick={onSwitchDemo} className="text-sky-700 underline font-semibold">
+          Use a demo account
+        </button>
+      </p>
       <div className="clerk-container w-full flex justify-center">
         <SignIn
           routing="hash"
@@ -111,15 +117,6 @@ function ClerkAuthTab({
           }}
         />
       </div>
-      <div className="pt-2 border-t border-hairline text-center">
-        <button
-          type="button"
-          onClick={onSwitchDemo}
-          className="text-xs text-sky-700 hover:underline font-medium"
-        >
-          Or sign in with email / Quick Accounts
-        </button>
-      </div>
     </div>
   );
 }
@@ -134,14 +131,14 @@ export default function AuthModal({
   clerkSyncError = '',
   onRetryClerkSync,
 }) {
-  const [activeTab, setActiveTab] = useState(hasClerk ? 'clerk' : 'demo'); // 'clerk' | 'demo'
+  const [activeTab, setActiveTab] = useState('demo'); // 'clerk' | 'demo'
 
   // Demo account states
   const [demoMode, setDemoMode] = useState('login');
-  const [email, setEmail] = useState('dilraj@yatra.local');
-  const [password, setPassword] = useState('yatra123');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
-  const [homeCity, setHomeCity] = useState('Bengaluru');
+  const [homeCity, setHomeCity] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -195,6 +192,7 @@ export default function AuthModal({
           </h2>
           <button
             onClick={onClose}
+            aria-label="Close"
             className="w-8 h-8 rounded-full bg-surface-soft hover:bg-hairline flex items-center justify-center transition-colors text-black/60 hover:text-black"
           >
             <X className="w-4 h-4" />
@@ -206,17 +204,6 @@ export default function AuthModal({
           <div className="grid grid-cols-2 gap-1.5 p-1 bg-surface-soft rounded-pill mb-6 border border-hairline">
             <button
               type="button"
-              onClick={() => setActiveTab('clerk')}
-              className={`py-2 text-xs font-semibold rounded-pill transition-all ${
-                activeTab === 'clerk'
-                  ? 'bg-white text-black shadow-xs font-bold'
-                  : 'text-black/60 hover:text-black'
-              }`}
-            >
-              Sign In
-            </button>
-            <button
-              type="button"
               onClick={() => setActiveTab('demo')}
               className={`py-2 text-xs font-semibold rounded-pill transition-all ${
                 activeTab === 'demo'
@@ -224,7 +211,18 @@ export default function AuthModal({
                   : 'text-black/60 hover:text-black'
               }`}
             >
-              Quick Accounts
+              Email or demo account
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('clerk')}
+              className={`py-2 text-xs font-semibold rounded-pill transition-all ${
+                activeTab === 'clerk'
+                  ? 'bg-white text-black shadow-xs font-bold'
+                  : 'text-black/60 hover:text-black'
+              }`}
+            >
+              Google and more
             </button>
           </div>
         )}
@@ -248,13 +246,13 @@ export default function AuthModal({
           <div className="space-y-5">
             {/* 1-Click Fast Logins */}
             <div>
-              <span className="caption-mono block mb-2 text-black/60">QUICK SIGN IN</span>
+              <span className="text-xs font-semibold block mb-2 text-black/60">Try a demo account</span>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {[
-                  { name: 'Dilraj Singh', role: 'Organizer', email: 'dilraj@yatra.local' },
-                  { name: 'Arya Wadhwa', role: 'Traveler', email: 'arya@yatra.local' },
-                  { name: 'Aarush Luthra', role: 'Traveler', email: 'aarush@yatra.local' },
-                  { name: 'ASI Tickets', role: 'Ticket Desk', email: 'operator@asi.gov.in' },
+                  { name: 'Dilraj Singh', role: 'Organises the demo trip', email: 'dilraj@yatra.local' },
+                  { name: 'Arya Wadhwa', role: 'Member of the demo trip', email: 'arya@yatra.local' },
+                  { name: 'Aarush Luthra', role: 'Member of the demo trip', email: 'aarush@yatra.local' },
+                  { name: 'ASI Tickets', role: 'Runs the ticket desk', email: 'operator@asi.gov.in' },
                 ].map((acc) => (
                   <button
                     key={acc.email}
@@ -267,11 +265,11 @@ export default function AuthModal({
                       <span className="text-xs font-bold text-black block group-hover:text-black">
                         {acc.name}
                       </span>
-                      <span className="text-[10px] text-black/50 block font-mono">
+                      <span className="text-xs text-black/60 block">
                         {acc.role}
                       </span>
                     </div>
-                    <span className="text-[10px] text-sky-700 font-mono mt-1.5 truncate">
+                    <span className="text-[11px] text-black/55 mt-1.5 truncate">
                       {acc.email}
                     </span>
                   </button>
@@ -282,8 +280,8 @@ export default function AuthModal({
             {/* Direct Form Fallback */}
             <div className="pt-3 border-t border-hairline space-y-3">
               <div className="flex items-center justify-between">
-                <span className="caption-mono text-black/60">
-                  {demoMode === 'login' ? 'SIGN IN WITH EMAIL' : 'CREATE ACCOUNT'}
+                <span className="text-xs font-semibold text-black/60">
+                  {demoMode === 'login' ? 'Sign in with email' : 'Create an account'}
                 </span>
                 <button
                   type="button"
@@ -298,17 +296,17 @@ export default function AuthModal({
                 {demoMode === 'register' && (
                   <div className="grid grid-cols-2 gap-2">
                     <div>
-                      <label className="caption-mono block mb-1">Full Name</label>
+                      <label className="text-xs font-semibold block mb-1">Full Name</label>
                       <input
                         className="field-input text-xs"
                         required
                         value={fullName}
                         onChange={(e) => setFullName(e.target.value)}
-                        placeholder="John Doe"
+                        placeholder="Asha Rao"
                       />
                     </div>
                     <div>
-                      <label className="caption-mono block mb-1">Home City</label>
+                      <label className="text-xs font-semibold block mb-1">Home City</label>
                       <input
                         className="field-input text-xs"
                         required
@@ -321,7 +319,7 @@ export default function AuthModal({
                 )}
 
                 <div>
-                  <label className="caption-mono block mb-1">Email</label>
+                  <label className="text-xs font-semibold block mb-1">Email</label>
                   <input
                     className="field-input text-xs"
                     type="email"
@@ -332,10 +330,12 @@ export default function AuthModal({
                 </div>
 
                 <div>
-                  <label className="caption-mono block mb-1">Password</label>
+                  <label className="text-xs font-semibold block mb-1">Password</label>
                   <input
                     className="field-input text-xs"
                     type="password"
+                    minLength={demoMode === 'register' ? 6 : undefined}
+                    autoComplete={demoMode === 'register' ? 'new-password' : 'current-password'}
                     required
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
@@ -353,7 +353,7 @@ export default function AuthModal({
                   disabled={loading}
                   className="btn-primary w-full text-xs py-2.5 font-semibold"
                 >
-                  {loading ? 'Authenticating...' : demoMode === 'login' ? 'Sign in' : 'Create account'}
+                  {loading ? 'Signing in…' : demoMode === 'login' ? 'Sign in' : 'Create account'}
                 </button>
               </form>
             </div>

@@ -1,14 +1,27 @@
+from datetime import date
 from typing import Any
 
 from app.core.db import get_pg_conn
 from app.core.exceptions import DomainError, NotFoundError
+from app.core.timeutil import ist_today
 from app.repositories import trip_repo
-from app.schemas.trip import ConstraintAdd, MemberAdd, TripCreate
+from app.schemas.trip import ConstraintAdd, MemberAdd, MemberUpdate, TripCreate, TripUpdate
+
+
+MAX_TRIP_DAYS = 30
+
+
+def check_trip_dates(start: date, end: date) -> None:
+    if end < start:
+        raise DomainError("end_date must be on or after start_date")
+    if start < ist_today():
+        raise DomainError("The trip cannot start in the past.")
+    if (end - start).days >= MAX_TRIP_DAYS:
+        raise DomainError(f"A trip can be at most {MAX_TRIP_DAYS} days long.")
 
 
 def create_trip(organizer_id: int, payload: TripCreate) -> dict[str, Any]:
-    if payload.end_date < payload.start_date:
-        raise DomainError("end_date must be on or after start_date")
+    check_trip_dates(payload.start_date, payload.end_date)
     return trip_repo.create_trip_with_organizer(
         organizer_id=organizer_id,
         title=payload.title.strip(),
@@ -79,8 +92,47 @@ def remove_member(trip_id: int, user_id: int, actor_user_id: int | None = None) 
     return {"status": "success", "message": f"Member {user_id} removed from trip {trip_id}"}
 
 
-def add_constraint(trip_id: int, payload: ConstraintAdd, actor_user_id: int | None = None) -> dict[str, Any]:
+def _is_organizer(detail: dict[str, Any], user_id: int) -> bool:
+    return int((detail.get("trip") or {}).get("organizer_id") or 0) == int(user_id)
+
+
+def update_trip(trip_id: int, payload: TripUpdate, actor_user_id: int) -> dict[str, Any]:
+    detail = _require_member(trip_id, actor_user_id)
+    if not _is_organizer(detail, actor_user_id):
+        raise DomainError("Only the trip organizer can change trip details.", status_code=403)
+    fields = {k: v for k, v in payload.model_dump(exclude_unset=True).items() if v is not None or k == "group_budget_inr"}
+    current = detail["trip"]
+    if "start_date" in fields or "end_date" in fields:
+        start = fields.get("start_date") or current["start_date"]
+        end = fields.get("end_date") or current["end_date"]
+        if (start, end) == (current["start_date"], current["end_date"]):
+            fields.pop("start_date", None)
+            fields.pop("end_date", None)
+        else:
+            check_trip_dates(start, end)
+            fields.update(start_date=start, end_date=end)
+    if fields.get("quorum_pct") == current["quorum_pct"]:
+        fields.pop("quorum_pct")
+    trip_repo.update_trip(trip_id, fields)
+    return get_trip(trip_id)
+
+
+def update_my_membership(trip_id: int, payload: MemberUpdate, actor_user_id: int) -> dict[str, Any]:
     _require_member(trip_id, actor_user_id)
+    return trip_repo.update_member(trip_id, actor_user_id, payload.model_dump(exclude_unset=True))
+
+
+def cancel_trip(trip_id: int, actor_user_id: int) -> dict[str, Any]:
+    if not _is_organizer(_require_member(trip_id, actor_user_id), actor_user_id):
+        raise DomainError("Only the trip organizer can cancel the trip.", status_code=403)
+    trip_repo.cancel_trip(trip_id)
+    return get_trip(trip_id)
+
+
+def add_constraint(trip_id: int, payload: ConstraintAdd, actor_user_id: int | None = None) -> dict[str, Any]:
+    detail = _require_member(trip_id, actor_user_id)
+    if actor_user_id is not None and payload.user_id != actor_user_id and not _is_organizer(detail, actor_user_id):
+        raise DomainError("You can only set your own preferences.", status_code=403)
     return trip_repo.add_constraint(
         trip_id=trip_id,
         user_id=payload.user_id,
@@ -88,3 +140,11 @@ def add_constraint(trip_id: int, payload: ConstraintAdd, actor_user_id: int | No
         value=payload.value,
         is_hard=payload.is_hard,
     )
+
+
+def delete_constraint(trip_id: int, constraint_id: int, actor_user_id: int) -> dict[str, Any]:
+    detail = _require_member(trip_id, actor_user_id)
+    owner = None if _is_organizer(detail, actor_user_id) else actor_user_id
+    if not trip_repo.delete_constraint(trip_id, constraint_id, owner):
+        raise NotFoundError("Preference not found.")
+    return {"status": "success"}

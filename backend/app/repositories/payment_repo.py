@@ -112,24 +112,11 @@ def capture_payment_atomic(
                        saga_id = COALESCE(%s, saga_id),
                        updated_at = NOW()
                  WHERE payment_id = %s
-                   AND status IN ('CREATED', 'AUTHORIZED')
+                   -- Razorpay lets a buyer retry a declined order, so a failed one can still be captured.
+                   AND status IN ('CREATED', 'AUTHORIZED', 'FAILED')
                 RETURNING payment_id
                 """,
                 (razorpay_payment_id, signature, payment_method, saga_id, payment_id),
-            )
-            row = cur.fetchone()
-            conn.commit()
-            if not row:
-                return None
-    return get_payment(payment_id)
-
-
-def link_payment_saga(payment_id: int, saga_id: int) -> dict[str, Any] | None:
-    with get_pg_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "UPDATE payment SET saga_id = %s, updated_at = NOW() WHERE payment_id = %s RETURNING payment_id",
-                (saga_id, payment_id),
             )
             row = cur.fetchone()
             conn.commit()

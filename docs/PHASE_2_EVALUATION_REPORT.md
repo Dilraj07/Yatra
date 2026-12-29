@@ -84,24 +84,25 @@ Rather than relying on application code that can be bypassed or manipulated, cri
 
 | Invariant | Implementation Mechanism | Trigger / Constraint Name | Error Code |
 |---|---|---|---|
-| **1. Quorum Consent** | `DEFERRABLE INITIALLY DEFERRED` Constraint Trigger | `trg_enforce_trip_approval_quorum` | `SQLSTATE P0001` |
+| **1. Quorum Consent** | `DEFERRABLE INITIALLY DEFERRED` Constraint Trigger | `trg_enforce_itinerary_quorum` | `SQLSTATE P0001` |
 | **2. Concurrency / No Oversell** | `SELECT ... FOR UPDATE` Row Lock + `CHECK` | `trg_sync_capacity_slot_seats` + `chk_capacity_no_oversell` | `SQLSTATE 23514` |
-| **3. Financial Zero-Sum** | Double-Entry Deferred Balance Trigger | `trg_enforce_zero_sum_ledger` | `SQLSTATE P0002` |
-| **4. Traveler Overlap Prevention**| `EXCLUDE USING gist` (`btree_gist` extension) | `no_participant_overlap` | `SQLSTATE 23P01` |
+| **3. Financial Zero-Sum** | Double-Entry Deferred Balance Trigger | `trg_enforce_balanced_ledger_on_entry` | `SQLSTATE P0002` |
+| **4. Traveler Overlap Prevention**| `EXCLUDE USING gist` (`btree_gist` extension) | `excl_leg_participant_no_overlap` | `SQLSTATE 23P01` |
 | **5. Referential Integrity** | Declarative Foreign Keys | `ON DELETE RESTRICT` (users, pois) / `CASCADE` (constraints) | `SQLSTATE 23503` |
 
 #### Detailed SQL Implementation of Key Rules:
 * **Quorum Deferred Trigger**:
   ```sql
-  CREATE CONSTRAINT TRIGGER trg_enforce_trip_approval_quorum
-  AFTER UPDATE OF status ON trip
+  CREATE CONSTRAINT TRIGGER trg_enforce_itinerary_quorum
+  AFTER UPDATE OF status ON itinerary
   DEFERRABLE INITIALLY DEFERRED
-  FOR EACH ROW EXECUTE FUNCTION enforce_trip_quorum();
+  FOR EACH ROW EXECUTE FUNCTION fn_enforce_itinerary_quorum();
   ```
 * **GiST Exclusion Constraint**:
   ```sql
-  CONSTRAINT no_participant_overlap
+  CONSTRAINT excl_leg_participant_no_overlap
   EXCLUDE USING gist (
+      itinerary_id WITH =,
       user_id WITH =,
       span WITH &&
   );
@@ -167,7 +168,7 @@ tests/test_db_invariants.py::test_rule4_gist_exclusion_blocks_overlapping_leg_pa
 When the AI agent or an unauthorized user attempts to insert overlapping activities for the same traveler, PostgreSQL rejects the transaction with code `23P01`:
 
 ```text
-ERROR:  conflicting key value violates exclusion constraint "no_participant_overlap"
+ERROR:  conflicting key value violates exclusion constraint "excl_leg_participant_no_overlap"
 DETAIL: Key (user_id, span)=(2, ["2026-12-20 18:00:00+05:30","2026-12-20 21:00:00+05:30")) 
         conflicts with existing key (user_id, span)=(2, ["2026-12-20 17:30:00+05:30","2026-12-20 19:30:00+05:30")).
 SQLSTATE: 23P01

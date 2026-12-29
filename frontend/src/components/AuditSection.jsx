@@ -1,246 +1,211 @@
-import React, { useState } from 'react';
-import { Database, FileJson, Bot, Layers, ShieldCheck, Activity, Search, RefreshCw } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { RefreshCw } from 'lucide-react';
+import { apiRequest } from '../api/client';
+import { pickActiveItinerary } from '../utils/tripUtils';
+import { fmtWhen } from '../utils/format';
 
-export default function AuditSection({ auditRows = [], nosqlDocs = {} }) {
-  const [subTab, setSubTab] = useState('pg');
-  const [filterText, setFilterText] = useState('');
-  const [selectedLog, setSelectedLog] = useState(null);
+const OP_STYLES = {
+  INSERT: 'bg-emerald-50 text-emerald-800 border-emerald-300',
+  UPDATE: 'bg-amber-50 text-amber-800 border-amber-300',
+  DELETE: 'bg-rose-50 text-rose-800 border-rose-300',
+};
+const OP_LABELS = { INSERT: 'Added', UPDATE: 'Changed', DELETE: 'Removed' };
 
-  const filteredAuditRows = auditRows.filter((r) => {
-    if (!filterText) return true;
-    const q = filterText.toLowerCase();
-    return (
-      (r.table_name || '').toLowerCase().includes(q) ||
-      (r.operation || '').toLowerCase().includes(q) ||
-      (r.partition_name || '').toLowerCase().includes(q) ||
-      String(r.row_pk || '').toLowerCase().includes(q)
-    );
+/** Only the columns that differ between the two row images. */
+function changedFields(row) {
+  const before = row.before_img || {};
+  const after = row.after_img || {};
+  if (row.operation !== 'UPDATE') return Object.entries(row.after_img || before).filter(([, v]) => v !== null).slice(0, 6).map(([k, v]) => [k, null, v]);
+  return Object.keys(after).filter((k) => k !== 'updated_at' && JSON.stringify(before[k]) !== JSON.stringify(after[k])).map((k) => [k, before[k], after[k]]);
+}
+const show = (v) => (v === null || v === undefined ? 'empty' : typeof v === 'object' ? JSON.stringify(v) : String(v));
+
+/** Each attempt breaks a rule on purpose. The database refuses it, so nothing is saved. */
+function ruleDemos({ tripId, userId, plan, slots, members, vote }) {
+  const open = plan && ['DRAFT', 'PROPOSED', 'APPROVED'].includes(plan.status);
+  const leg = plan?.legs?.[0];
+  const slot = slots[0];
+  return [
+    {
+      id: 'quorum',
+      title: 'Approve a plan without enough votes',
+      rule: 'A deferred trigger counts the approvals when the transaction commits.',
+      ready: plan?.status === 'PROPOSED' && vote && !vote.quorum_met,
+      why: 'Needs a plan that is still being voted on and does not have enough approvals.',
+      go: () => apiRequest(`/api/voting/itineraries/${plan.itinerary_id}/approve`, { method: 'POST' }),
+    },
+    {
+      id: 'overlap',
+      title: 'Put someone in two places at once',
+      rule: 'A GiST exclusion constraint refuses overlapping times for the same person.',
+      ready: open && plan.status !== 'APPROVED' && leg,
+      why: 'Needs a plan with at least one stop that is not approved or booked.',
+      go: () =>
+        apiRequest(`/api/itineraries/${plan.itinerary_id}/legs`, {
+          method: 'POST',
+          body: JSON.stringify({ kind: 'ACTIVITY', title: 'Rule demo: clashing stop', span_start: leg.span_start, span_end: leg.span_end, participant_ids: (leg.participants || []).map((p) => p.user_id) }),
+        }),
+    },
+    {
+      id: 'ledger',
+      title: 'Save an expense that does not add up',
+      rule: 'A deferred trigger checks that every expense sums to zero.',
+      ready: members.length > 0,
+      go: () => apiRequest('/api/expenses', { method: 'POST', body: JSON.stringify({ trip_id: tripId, payer_id: userId, description: 'Rule demo: unbalanced expense', amount: 100, test_unbalanced_ledger: true }) }),
+    },
+    {
+      id: 'capacity',
+      title: 'Hold more seats than exist',
+      rule: 'A CHECK constraint keeps seats taken between zero and the capacity, under a row lock.',
+      ready: Boolean(slot) && plan?.status !== 'CONFIRMED',
+      why: 'Needs an entry ticket in the plan.',
+      go: () => apiRequest('/api/inventory/holds', { method: 'POST', body: JSON.stringify({ slot_id: slot.slot_id, leg_id: slot.leg_id, seats: Number(slot.capacity_total) + 1 }) }),
+    },
+  ];
+}
+
+export default function AuditSection({ activeTripId, tripDetail, itineraries = [], proposals = [], slots = [], currentUser, onRefresh, notify }) {
+  const [tab, setTab] = useState('changes');
+  const [rows, setRows] = useState(null);
+  const [docs, setDocs] = useState(null);
+  const [filter, setFilter] = useState('');
+  const [results, setResults] = useState({});
+  const [running, setRunning] = useState('');
+
+  const load = useCallback(async () => {
+    try {
+      const [log, nosql] = await Promise.all([
+        apiRequest(`/api/audit/postgres-log?trip_id=${activeTripId}&limit=100`),
+        apiRequest(`/api/audit/nosql-documents?trip_id=${activeTripId}`),
+      ]);
+      setRows(log);
+      setDocs(nosql);
+    } catch (err) {
+      setRows([]);
+      notify('error', err.message, err.pgDetail);
+    }
+  }, [activeTripId, notify]);
+  useEffect(() => { load(); }, [load]);
+
+  const plan = pickActiveItinerary(itineraries);
+  const demos = ruleDemos({
+    tripId: activeTripId,
+    userId: currentUser?.user_id,
+    plan,
+    slots,
+    members: tripDetail?.members || [],
+    vote: proposals.find((p) => p.itinerary_id === plan?.itinerary_id),
   });
 
-  const getOpBadge = (op) => {
-    switch (op) {
-      case 'INSERT':
-        return 'bg-emerald-50 text-emerald-800 border-emerald-300';
-      case 'UPDATE':
-        return 'bg-amber-50 text-amber-800 border-amber-300';
-      case 'DELETE':
-        return 'bg-rose-50 text-rose-800 border-rose-300';
-      default:
-        return 'bg-slate-100 text-slate-800 border-slate-300';
+  async function attempt(demo) {
+    setRunning(demo.id);
+    try {
+      await demo.go();
+      setResults((r) => ({ ...r, [demo.id]: { accepted: true } }));
+      onRefresh(activeTripId);
+    } catch (err) {
+      setResults((r) => ({ ...r, [demo.id]: { message: err.message, db: err.pgDetail?.db_message, code: err.pgDetail?.error_code, rule: err.pgDetail?.constraint || err.pgDetail?.enforced_by } }));
+    } finally {
+      setRunning('');
     }
-  };
+  }
+
+  const q = filter.trim().toLowerCase();
+  const shown = (rows || []).filter((r) => !q || [r.table_name, OP_LABELS[r.operation], r.operation, r.row_pk].some((v) => String(v || '').toLowerCase().includes(q)));
+  const mongo = [
+    ['llm_conversations', 'AI requests and answers'],
+    ['itinerary_drafts', 'Plan drafts'],
+    ['supplier_snapshots', 'Booking partner replies'],
+  ];
 
   return (
-    <div className="space-y-6">
-      {/* Header Banner */}
-      <div className="bg-white border border-hairline rounded-2xl p-6 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
+    <div className="color-block bg-surface-soft border border-hairline space-y-6">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <span className="eyebrow-mono text-black/60">SYSTEM OBSERVABILITY</span>
-          <h2 className="display-lg mt-1 text-black">System Activity & Event Logs</h2>
-          <p className="text-xs text-neutral-500 max-w-2xl mt-1">
-            Real-time audit log tracking system events, booking state transitions, and partner integrations.
-          </p>
+          <h2 className="display-lg">Activity log</h2>
+          <p className="text-sm text-ink/70 mt-1">Every change to this trip, recorded by the database itself, and the rules that protect it.</p>
         </div>
+        <button type="button" onClick={load} className="btn-secondary text-sm py-2"><RefreshCw className="w-4 h-4" /> Refresh</button>
       </div>
 
-      {/* Metrics Row */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div className="bg-white border border-hairline rounded-2xl p-4 shadow-xs">
-          <div className="flex items-center gap-2 text-neutral-400 text-xs font-medium">
-            <Database className="w-3.5 h-3.5 text-blue-600" />
-            <span>TRANSACTION AUDIT LOGS</span>
-          </div>
-          <div className="text-xl font-bold font-mono text-slate-900 mt-1">
-            Active Event Log
-          </div>
-          <p className="text-[11px] text-neutral-500 mt-0.5">
-            Partitioned event stream by timestamp
-          </p>
-        </div>
-
-        <div className="bg-white border border-hairline rounded-2xl p-4 shadow-xs">
-          <div className="flex items-center gap-2 text-neutral-400 text-xs font-medium">
-            <Activity className="w-3.5 h-3.5 text-emerald-600" />
-            <span>RECORDED EVENTS</span>
-          </div>
-          <div className="text-xl font-bold font-mono text-slate-900 mt-1">
-            {auditRows.length} Logged Events
-          </div>
-          <p className="text-[11px] text-neutral-500 mt-0.5">
-            Automated before/after state captures
-          </p>
-        </div>
-
-        <div className="bg-white border border-hairline rounded-2xl p-4 shadow-xs">
-          <div className="flex items-center gap-2 text-neutral-400 text-xs font-medium">
-            <FileJson className="w-3.5 h-3.5 text-purple-600" />
-            <span>PARTNER INTEGRATION LOGS</span>
-          </div>
-          <div className="text-xl font-bold font-mono text-slate-900 mt-1">
-            {nosqlDocs?.supplier_snapshots?.length || 0} External Snapshots
-          </div>
-          <p className="text-[11px] text-neutral-500 mt-0.5">
-            Partner booking & external event logs
-          </p>
-        </div>
+      <div className="inline-flex flex-wrap gap-1 p-1 rounded-2xl bg-white border border-hairline text-sm">
+        {[['changes', 'Changes (PostgreSQL)'], ['rules', 'Test the rules'], ['documents', 'Documents (MongoDB)']].map(([id, label]) => (
+          <button key={id} type="button" aria-pressed={tab === id} onClick={() => setTab(id)} className={`px-4 py-1.5 rounded-xl ${tab === id ? 'bg-black text-white font-semibold' : 'text-ink/70 hover:text-ink'}`}>{label}</button>
+        ))}
       </div>
 
-      {/* Sub-Tabs View Switcher */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="bg-surface-soft border border-hairline rounded-2xl p-1.5 flex gap-1 shadow-2xs">
-          <button
-            onClick={() => setSubTab('pg')}
-            className={`py-2 px-4 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-all ${
-              subTab === 'pg'
-                ? 'bg-white text-slate-900 shadow-xs border border-hairline font-bold'
-                : 'text-neutral-500 hover:text-slate-900'
-            }`}
-          >
-            <Database className="w-3.5 h-3.5 text-blue-600" /> Transaction Audit ({auditRows.length})
-          </button>
-          <button
-            onClick={() => setSubTab('snapshots')}
-            className={`py-2 px-4 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-all ${
-              subTab === 'snapshots'
-                ? 'bg-white text-slate-900 shadow-xs border border-hairline font-bold'
-                : 'text-neutral-500 hover:text-slate-900'
-            }`}
-          >
-            <FileJson className="w-3.5 h-3.5 text-purple-600" /> Partner API Logs ({nosqlDocs?.supplier_snapshots?.length || 0})
-          </button>
-          <button
-            onClick={() => setSubTab('llm')}
-            className={`py-2 px-4 text-xs font-semibold rounded-xl flex items-center gap-1.5 transition-all ${
-              subTab === 'llm'
-                ? 'bg-white text-slate-900 shadow-xs border border-hairline font-bold'
-                : 'text-neutral-500 hover:text-slate-900'
-            }`}
-          >
-            <Bot className="w-3.5 h-3.5 text-emerald-600" /> AI Assistant Activity ({nosqlDocs?.llm_conversations?.length || 0})
-          </button>
-        </div>
-
-        {subTab === 'pg' && (
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-neutral-400 absolute left-3 top-2.5" />
-            <input
-              type="text"
-              placeholder="Filter by table, op, or PK..."
-              value={filterText}
-              onChange={(e) => setFilterText(e.target.value)}
-              className="bg-white border border-hairline rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-800 focus:outline-none focus:ring-1 focus:ring-black w-64 shadow-2xs"
-            />
-          </div>
-        )}
-      </div>
-
-      {/* Main Content Area */}
-      <div className="bg-white border border-hairline rounded-2xl p-6 shadow-xs">
-        {/* TAB 1: PostgreSQL Partitioned Audit Table */}
-        {subTab === 'pg' && (
-          <div className="overflow-x-auto space-y-3">
-            <table className="w-full text-left text-xs font-mono">
-              <thead>
-                <tr className="border-b border-hairline text-neutral-400 text-[11px] font-bold">
-                  <th className="py-2.5 pr-4">PARTITION TABLE</th>
-                  <th className="py-2.5 pr-4">TARGET TABLE</th>
-                  <th className="py-2.5 pr-4">OPERATION</th>
-                  <th className="py-2.5 pr-4">ROW PK</th>
-                  <th className="py-2.5 pr-4">TIMESTAMP</th>
-                  <th className="py-2.5">MUTATION IMAGE (STATE SNAPSHOT)</th>
-                </tr>
+      {tab === 'changes' && (
+        <section className="editorial-card space-y-3">
+          <input aria-label="Filter changes" placeholder="Filter by table, action or row number" className="field-input max-w-sm py-2 text-sm" value={filter} onChange={(e) => setFilter(e.target.value)} />
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="text-xs text-ink/60">
+                <tr>{['When', 'Table', 'Action', 'What changed', 'Stored in'].map((h) => <th key={h} className="py-2 pr-4 font-normal">{h}</th>)}</tr>
               </thead>
               <tbody>
-                {filteredAuditRows.map((r, idx) => (
-                  <tr
-                    key={`${r.audit_id || idx}-${r.changed_at}`}
-                    className="border-b border-hairline/60 hover:bg-slate-50 transition-colors"
-                  >
-                    <td className="py-2.5 pr-4 font-semibold text-slate-800">{r.partition_name}</td>
-                    <td className="py-2.5 pr-4 font-bold text-slate-900">{r.table_name}</td>
-                    <td className="py-2.5 pr-4">
-                      <span className={`px-2 py-0.5 rounded font-bold border text-[10px] ${getOpBadge(r.operation)}`}>
-                        {r.operation}
-                      </span>
+                {shown.map((r) => (
+                  <tr key={`${r.partition_name}-${r.audit_id}`} className="border-t border-hairline-soft align-top">
+                    <td className="py-2 pr-4 whitespace-nowrap">{fmtWhen(r.changed_at)}</td>
+                    <td className="py-2 pr-4">{r.table_name} <span className="text-ink/55">#{r.row_pk}</span></td>
+                    <td className="py-2 pr-4"><span className={`px-2 py-0.5 rounded border text-xs ${OP_STYLES[r.operation]}`}>{OP_LABELS[r.operation] || r.operation}</span></td>
+                    <td className="py-2 pr-4 text-xs min-w-[16rem]">
+                      {changedFields(r).map(([k, before, after]) => (
+                        <div key={k} className="break-words"><span className="text-ink/60">{k}:</span> {r.operation === 'UPDATE' && <><s className="text-ink/50">{show(before)}</s> → </>}{show(after)}</div>
+                      ))}
                     </td>
-                    <td className="py-2.5 pr-4 text-slate-700">#{r.row_pk}</td>
-                    <td className="py-2.5 pr-4 text-neutral-400 text-[11px]">
-                      {r.changed_at ? new Date(r.changed_at).toLocaleTimeString() : 'Recent'}
-                    </td>
-                    <td className="py-2.5 max-w-md">
-                      <div className="bg-surface-soft px-2.5 py-1 rounded border border-hairline/70 text-[11px] text-slate-700 truncate font-mono">
-                        {JSON.stringify(r.after_img || r.before_img)}
-                      </div>
-                    </td>
+                    <td className="py-2 text-xs text-ink/60">{r.partition_name}</td>
                   </tr>
                 ))}
-
-                {filteredAuditRows.length === 0 && (
-                  <tr>
-                    <td colSpan={6} className="py-8 text-center text-xs text-neutral-400">
-                      No audit rows matching filter. Execute an action to record mutations.
-                    </td>
-                  </tr>
-                )}
               </tbody>
             </table>
           </div>
-        )}
+          {rows === null && <p className="text-sm text-ink/60">Loading…</p>}
+          {rows && !shown.length && <p className="text-sm text-ink/60">{q ? 'Nothing matches that filter.' : 'No changes yet. Vote, edit the plan or hold seats and it will show up here.'}</p>}
+        </section>
+      )}
 
-        {/* TAB 2: Supplier Snapshots */}
-        {subTab === 'snapshots' && (
-          <div className="space-y-4">
-            <div className="text-xs text-neutral-500">
-              Event logs from external travel partners (payments, airlines, hotels) captured during bookings.
-            </div>
-            <div className="space-y-3 font-mono text-xs">
-              {(nosqlDocs?.supplier_snapshots || []).map((d) => (
-                <div key={d._id} className="p-4 bg-surface-soft rounded-xl border border-hairline space-y-2">
-                  <div className="flex items-center justify-between text-xs font-sans pb-1 border-b border-hairline">
-                    <span className="font-bold text-slate-900">{d.provider?.toUpperCase()} · {d.action}</span>
-                    <span className="text-[11px] text-neutral-400 font-mono">{d.captured_at}</span>
-                  </div>
-                  <pre className="overflow-x-auto text-[11px] text-slate-800 leading-relaxed">
-                    {JSON.stringify(d, null, 2)}
-                  </pre>
-                </div>
-              ))}
-              {(!nosqlDocs?.supplier_snapshots || nosqlDocs.supplier_snapshots.length === 0) && (
-                <div className="p-8 text-center text-xs text-neutral-400 border border-dashed border-hairline rounded-xl">
-                  Run a Booking Saga in the Saga tab to populate supplier snapshots.
-                </div>
-              )}
-            </div>
-          </div>
-        )}
+      {tab === 'rules' && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {demos.map((d) => {
+            const res = results[d.id];
+            return (
+              <section key={d.id} className="editorial-card space-y-3 text-sm">
+                <h3 className="font-bold">{d.title}</h3>
+                <p className="text-ink/70">{d.rule}</p>
+                <button type="button" disabled={!d.ready || Boolean(running)} onClick={() => attempt(d)} className="btn-primary text-sm py-2">{running === d.id ? 'Trying…' : 'Try it'}</button>
+                {!d.ready && <p className="text-xs text-ink/60">{d.why}</p>}
+                {res && (res.accepted ? (
+                  <p role="status" className="rounded-md border border-amber-300 bg-amber-50 p-3">The change was accepted, which was not expected.</p>
+                ) : (
+                  <p role="status" className="rounded-md border border-emerald-300 bg-emerald-50 p-3">
+                    <strong>Refused, nothing was saved.</strong> {res.message}
+                    {res.db && <span className="block text-xs mt-1">Database said: {res.db}</span>}
+                    {res.rule && <span className="block text-xs mt-1">Rule: <code>{res.rule}</code>{res.code ? ` (${res.code})` : ''}</span>}
+                  </p>
+                ))}
+              </section>
+            );
+          })}
+        </div>
+      )}
 
-        {/* TAB 3: LLM Traces */}
-        {subTab === 'llm' && (
-          <div className="space-y-4">
-            <div className="text-xs text-neutral-500">
-              Captured conversation context, extracted trip intents, and itinerary planning steps.
-            </div>
-            <div className="space-y-3 font-mono text-xs">
-              {(nosqlDocs?.llm_conversations || []).map((d) => (
-                <div key={d._id} className="p-4 bg-surface-soft rounded-xl border border-hairline space-y-2">
-                  <div className="flex items-center justify-between text-xs font-sans pb-1 border-b border-hairline">
-                    <span className="font-bold text-slate-900">ENGINE: {d.engine}</span>
-                    <span className="text-[11px] text-neutral-400 font-mono">{d.captured_at}</span>
-                  </div>
-                  <pre className="overflow-x-auto text-[11px] text-slate-800 leading-relaxed">
-                    {JSON.stringify(d, null, 2)}
-                  </pre>
-                </div>
+      {tab === 'documents' && (
+        <div className="space-y-4">
+          {docs && !docs.available && <p className="editorial-card text-sm">MongoDB is not reachable, so documents are not being saved. Everything else still works.</p>}
+          {docs?.available && mongo.map(([name, label]) => (
+            <section key={name} className="editorial-card space-y-2">
+              <h3 className="font-bold">{label} <span className="font-normal text-ink/60">({docs[name].length})</span></h3>
+              {!docs[name].length && <p className="text-sm text-ink/60">None for this trip yet.</p>}
+              {docs[name].map((d) => (
+                <details key={d._id} className="rounded-md bg-surface-soft p-3 text-sm">
+                  <summary className="cursor-pointer">{fmtWhen(d.created_at || d.captured_at)} · {d.engine || [d.provider, d.action].filter(Boolean).join(', ') || name}</summary>
+                  <pre className="mt-2 text-xs overflow-x-auto max-h-80">{JSON.stringify(d, null, 2)}</pre>
+                </details>
               ))}
-              {(!nosqlDocs?.llm_conversations || nosqlDocs.llm_conversations.length === 0) && (
-                <div className="p-8 text-center text-xs text-neutral-400 border border-dashed border-hairline rounded-xl">
-                  Click "Synthesize Plan" in Trip Workspace to populate LLM reasoning traces.
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-      </div>
+            </section>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

@@ -53,7 +53,7 @@ def book_flight_duffel(
     if simulate_failure:
         resp = {"status": "failed", "error": "DUFFEL_FARE_EXPIRED", "message": "Supplier rejected booking during saga."}
         _log_snapshot(trip_id, saga_id, "duffel", "create_order", req, resp, "sandbox_local")
-        raise RuntimeError("Duffel supplier rejected booking: DUFFEL_FARE_EXPIRED")
+        raise RuntimeError("The flight sold out at this fare (DUFFEL_FARE_EXPIRED).")
 
     if settings.duffel_api_key:
         try:
@@ -109,7 +109,7 @@ def book_hotel_liteapi(
     if simulate_failure:
         resp = {"status": "failed", "error": "LITEAPI_ROOM_UNAVAILABLE", "message": "Inventory sold out at confirmation."}
         _log_snapshot(trip_id, saga_id, "liteapi", "book_hotel", req, resp, "sandbox_local")
-        raise RuntimeError("LiteAPI rejected hotel booking: LITEAPI_ROOM_UNAVAILABLE")
+        raise RuntimeError("The stay has no rooms left (LITEAPI_ROOM_UNAVAILABLE).")
 
     if settings.liteapi_key:
         try:
@@ -161,7 +161,7 @@ def charge_payment_razorpay(
     if simulate_failure:
         resp = {"status": "failed", "order_id": order_id, "error": "RAZORPAY_PAYMENT_DECLINED"}
         _log_snapshot(trip_id, saga_id, "razorpay", "capture_payment", req, resp, "sandbox_local")
-        raise RuntimeError("Razorpay payment declined: RAZORPAY_PAYMENT_DECLINED")
+        raise RuntimeError("The payment was declined (RAZORPAY_PAYMENT_DECLINED).")
 
     if settings.razorpay_key_id and settings.razorpay_key_secret:
         try:

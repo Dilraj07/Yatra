@@ -2,9 +2,13 @@ import logging
 import time
 from typing import Any
 import httpx
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
 
 from app.core.config import settings
+from app.core.exceptions import DomainError, NotFoundError
+from app.core.security import get_current_user
+from app.core.timeutil import ist_today, parse_day
+from app.services import places
 
 logger = logging.getLogger("yatra.radar")
 
@@ -14,172 +18,34 @@ router = APIRouter(prefix="/api/radar", tags=["Live Real-Time Travel Radar (Zero
 _CACHE: dict[str, tuple[float, Any]] = {}
 CACHE_TTL_SECS = 15.0
 
-# Canonical Coordinates for popular travel hubs
-DESTINATIONS = {
-    "goa": {
-        "name": "Goa",
-        "lat": 15.2993,
-        "lon": 74.1240,
-        "bbox": (14.5, 73.5, 16.0, 74.5),
-    },
-    "agra": {
-        "name": "Agra",
-        "lat": 27.1767,
-        "lon": 78.0081,
-        "bbox": (26.8, 77.5, 27.6, 78.5),
-    },
-    "bengaluru": {
-        "name": "Bengaluru",
-        "lat": 12.9716,
-        "lon": 77.5946,
-        "bbox": (12.5, 77.0, 13.5, 78.0),
-    },
-    "delhi": {
-        "name": "Delhi / NCR",
-        "lat": 28.6139,
-        "lon": 77.2090,
-        "bbox": (28.2, 76.8, 29.0, 77.6),
-    },
-    "jaipur": {
-        "name": "Jaipur",
-        "lat": 26.9124,
-        "lon": 75.7873,
-        "bbox": (26.5, 75.3, 27.3, 76.2),
-        "typical_hotels": [
-            {"name": "Rambagh Palace", "locality": "Bhawani Singh Rd, Jaipur", "stars": 5, "est_cost_inr": 26000, "lat": 26.8982, "lon": 75.8082},
-            {"name": "ITC Rajputana", "locality": "Palace Rd, Jaipur", "stars": 5, "est_cost_inr": 8800, "lat": 26.9195, "lon": 75.7924},
-            {"name": "Zostel Jaipur", "locality": "MI Rd, Jaipur", "stars": 3, "est_cost_inr": 1400, "lat": 26.9175, "lon": 75.8180},
-        ],
-    },
-    "mumbai": {
-        "name": "Mumbai",
-        "lat": 19.0760,
-        "lon": 72.8777,
-        "bbox": (18.8, 72.7, 19.4, 73.1),
-        "typical_hotels": [
-            {"name": "The Taj Mahal Palace", "locality": "Colaba, Mumbai", "stars": 5, "est_cost_inr": 22000, "lat": 18.9217, "lon": 72.8332},
-            {"name": "Trident Nariman Point", "locality": "Marine Drive, Mumbai", "stars": 5, "est_cost_inr": 14000, "lat": 18.9277, "lon": 72.8213},
-        ],
-    },
-    "hampi": {
-        "name": "Hampi",
-        "lat": 15.3350,
-        "lon": 76.4600,
-        "bbox": (15.1, 76.2, 15.5, 76.7),
-        "typical_hotels": [
-            {"name": "Evolve Back Kamalapura Palace", "locality": "Kamalapura, Hampi", "stars": 5, "est_cost_inr": 18500, "lat": 15.2980, "lon": 76.4730},
-            {"name": "Heritage Resort Hampi", "locality": "Hospet Rd, Hampi", "stars": 4, "est_cost_inr": 5200, "lat": 15.2910, "lon": 76.4180},
-        ],
-    },
-    "udaipur": {
-        "name": "Udaipur",
-        "lat": 24.5854,
-        "lon": 73.7125,
-        "bbox": (24.3, 73.4, 24.9, 74.0),
-        "typical_hotels": [
-            {"name": "Taj Lake Palace", "locality": "Pichola, Udaipur", "stars": 5, "est_cost_inr": 32000, "lat": 24.5754, "lon": 73.6800},
-            {"name": "Trident Udaipur", "locality": "Haridasji Ki Magri, Udaipur", "stars": 5, "est_cost_inr": 10500, "lat": 24.5740, "lon": 73.6660},
-        ],
-    },
-    "kochi": {
-        "name": "Kochi",
-        "lat": 9.9312,
-        "lon": 76.2673,
-        "bbox": (9.7, 76.1, 10.2, 76.5),
-        "typical_hotels": [
-            {"name": "Brunton Boatyard", "locality": "Fort Kochi, Kochi", "stars": 5, "est_cost_inr": 11500, "lat": 9.9682, "lon": 76.2450},
-            {"name": "Grand Hyatt Kochi Bolgatty", "locality": "Bolgatty Island, Kochi", "stars": 5, "est_cost_inr": 12500, "lat": 9.9922, "lon": 76.2690},
-        ],
-    },
-    "manali": {
-        "name": "Manali",
-        "lat": 32.2432,
-        "lon": 77.1892,
-        "bbox": (32.0, 76.9, 32.5, 77.4),
-        "typical_hotels": [
-            {"name": "Span Resort and Spa", "locality": "Kullu Manali Hwy, Manali", "stars": 5, "est_cost_inr": 9800, "lat": 32.1422, "lon": 77.1755},
-            {"name": "The Himalayan", "locality": "Hadimba Rd, Manali", "stars": 4, "est_cost_inr": 6400, "lat": 32.2410, "lon": 77.1835},
-        ],
-    },
-    "varanasi": {
-        "name": "Varanasi",
-        "lat": 25.3176,
-        "lon": 82.9739,
-        "bbox": (25.1, 82.8, 25.5, 83.2),
-        "typical_hotels": [
-            {"name": "BrijRama Palace", "locality": "Darbhanga Ghat, Varanasi", "stars": 5, "est_cost_inr": 18000, "lat": 25.3068, "lon": 83.0103},
-            {"name": "Taj Ganges Varanasi", "locality": "Nadesar Palace Grounds", "stars": 5, "est_cost_inr": 11000, "lat": 25.3324, "lon": 82.9896},
-        ],
-    },
-    "hyderabad": {
-        "name": "Hyderabad",
-        "lat": 17.3850,
-        "lon": 78.4867,
-        "bbox": (17.1, 78.2, 17.7, 78.8),
-        "typical_hotels": [
-            {"name": "Taj Falaknuma Palace", "locality": "Engine Bowli, Hyderabad", "stars": 5, "est_cost_inr": 29000, "lat": 17.3314, "lon": 78.4675},
-        ],
-    },
-    "chennai": {
-        "name": "Chennai",
-        "lat": 13.0827,
-        "lon": 80.2707,
-        "bbox": (12.8, 80.0, 13.3, 80.5),
-        "typical_hotels": [
-            {"name": "ITC Grand Chola", "locality": "Guindy, Chennai", "stars": 5, "est_cost_inr": 12000, "lat": 13.0108, "lon": 80.2206},
-        ],
-    },
-}
+
+# Searches cost money, so results are kept for ten minutes and only signed-in travelers can search.
+PRICE_CACHE_SECS = 600.0
 
 
-def _resolve_destination(city: str) -> dict[str, Any]:
-    """Resolve city to known hub or live Open-Meteo geocoded bbox."""
-    raw = (city or "").strip()
-    key = raw.lower()
-    if not key:
-        return DEFAULT_DEST
-    if key in DESTINATIONS:
-        return DESTINATIONS[key]
-    for k, val in DESTINATIONS.items():
-        if k in key or val["name"].lower() in key:
-            return val
+def _place(city: str) -> dict[str, Any]:
+    found = places.resolve_destination(city)
+    if not found:
+        raise NotFoundError(f"I couldn't find '{city.strip()[:40]}' in India. Check the spelling or try a nearby city.")
+    return found
 
-    cache_key = f"geo_{key}"
-    cached = _get_cached(cache_key)
-    if cached:
-        return cached
 
-    try:
-        with httpx.Client(timeout=3.5) as client:
-            resp = client.get(
-                "https://geocoding-api.open-meteo.com/v1/search",
-                params={"name": raw, "count": 1, "language": "en", "format": "json"},
-            )
-            if resp.status_code == 200:
-                results = resp.json().get("results") or []
-                if results:
-                    r0 = results[0]
-                    lat = float(r0["latitude"])
-                    lon = float(r0["longitude"])
-                    resolved = {
-                        "name": r0.get("name") or raw.title(),
-                        "lat": lat,
-                        "lon": lon,
-                        "bbox": (round(lat - 0.5, 3), round(lon - 0.5, 3), round(lat + 0.5, 3), round(lon + 0.5, 3)),
-                        "typical_hotels": [],
-                    }
-                    _set_cached(cache_key, resolved)
-                    return resolved
-    except Exception as exc:
-        logger.debug("Open-Meteo geocoding failed for %s: %s", raw, exc)
+def _future_day(value: str, label: str) -> str:
+    day = parse_day(value)
+    if not day or day < ist_today():
+        raise DomainError(f"Choose a {label} from today onwards.")
+    return day.isoformat()
 
-    return {
-        "name": raw.title(),
-        "lat": DEFAULT_DEST["lat"],
-        "lon": DEFAULT_DEST["lon"],
-        "bbox": DEFAULT_DEST["bbox"],
-        "typical_hotels": DEFAULT_DEST["typical_hotels"],
-    }
+
+def _search_failed(exc: Exception) -> str:
+    """A message without the exception text, which can contain the search URL and its key."""
+    code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+    logger.warning("Price search failed: %s", f"HTTP {code}" if code else type(exc).__name__)
+    if code in (401, 403):
+        return "Live prices are off: the search key was not accepted."
+    if code == 429:
+        return "The monthly limit for live price searches has been reached."
+    return "Live prices could not be reached just now. Please try again in a minute."
 
 
 def _get_cached(key: str) -> Any | None:
@@ -213,18 +79,18 @@ def _detect_airline(callsign: str) -> dict[str, str]:
 
 @router.get("/flights")
 def get_live_flights(
-    city: str = Query("goa", description="City to track flights for"),
+    city: str = Query(..., min_length=2, max_length=60, description="City to track flights for"),
 ):
     """
     Live real-time aircraft radar powered by OpenSky Network.
-    Requires ZERO API keys, ZERO login, and is completely free.
+    No key or sign-in needed.
     """
     cache_key = f"flights_{city.lower()}"
     cached = _get_cached(cache_key)
     if cached:
         return cached
 
-    dest = _resolve_destination(city)
+    dest = _place(city)
     lamin, lomin, lamax, lomax = dest["bbox"]
 
     # OpenSky Network live query (No key required)
@@ -271,14 +137,12 @@ def get_live_flights(
                         "live_source": "OpenSky Network (Live Radar)",
                     })
     except (httpx.HTTPError, ValueError, TypeError) as exc:
-        logger.warning("OpenSky fetch failed: %s", exc)
+        logger.warning("OpenSky fetch failed: %s", type(exc).__name__)
 
     result = {
         "city": dest["name"],
         "total_tracked": len(aircraft_list),
         "source": "OpenSky Network (Public Unauthenticated Airspace Telemetry)",
-        "auth_required": False,
-        "cost": "100% Free Open API",
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
         "available": available,
         "flights": aircraft_list,
@@ -289,18 +153,18 @@ def get_live_flights(
 
 @router.get("/hotels")
 def get_live_hotels(
-    city: str = Query("goa", description="City to search hotels in"),
+    city: str = Query(..., min_length=2, max_length=60, description="City to search hotels in"),
 ):
     """
     Live real hotels search powered by OpenStreetMap / Photon Geocoding.
-    Requires ZERO API keys, ZERO login, and is completely free.
+    No key or sign-in needed.
     """
     cache_key = f"hotels_{city.lower()}"
     cached = _get_cached(cache_key)
     if cached:
         return cached
 
-    dest = _resolve_destination(city)
+    dest = _place(city)
     city_name = dest["name"]
     hotels_list = []
     available = False
@@ -309,7 +173,9 @@ def get_live_hotels(
     url = "https://photon.komoot.io/api/"
     try:
         with httpx.Client(timeout=4.0) as client:
-            resp = client.get(url, params={"q": f"hotel {city_name}", "limit": 6}, headers={"User-Agent": "YatraRVCE/1.0"})
+            resp = client.get(url, params={
+                "q": f"hotel {city_name}", "limit": 30, "lat": dest["lat"], "lon": dest["lon"], "osm_tag": "tourism",
+            }, headers={"User-Agent": "YatraRVCE/1.0"})
             if resp.status_code == 200:
                 features = resp.json().get("features") or []
                 available = True
@@ -323,6 +189,9 @@ def get_live_hotels(
                         continue
                     if props.get("osm_value") not in ("hotel", "guest_house", "hostel", "motel", "resort", "apartment"):
                         continue
+                    # The search matches names, so "Hotel Manali" in Delhi comes back too. Keep only places that are really here.
+                    if places.distance_km(dest["lat"], dest["lon"], coords[1], coords[0]) > 40:
+                        continue
                     locality = props.get("city") or props.get("district") or props.get("state") or city_name
                     
                     hotels_list.append({
@@ -333,17 +202,15 @@ def get_live_hotels(
                         "live_source": "OpenStreetMap / Photon",
                     })
     except (httpx.HTTPError, ValueError, TypeError, IndexError) as exc:
-        logger.warning("Photon hotel lookup failed: %s", exc)
+        logger.warning("Photon hotel lookup failed: %s", type(exc).__name__)
 
     result = {
         "city": city_name,
         "total_found": len(hotels_list),
         "source": "OpenStreetMap / Photon (Public Unauthenticated POI Data)",
-        "auth_required": False,
-        "cost": "100% Free Open API",
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
         "available": available,
-        "hotels": hotels_list,
+        "hotels": hotels_list[:8],
     }
     _set_cached(cache_key, result)
     return result
@@ -351,13 +218,13 @@ def get_live_hotels(
 
 @router.get("/weather")
 def get_live_weather(
-    city: str = Query("goa", description="City to get live weather for"),
+    city: str = Query(..., min_length=2, max_length=60, description="City to get live weather for"),
 ):
     """
     Live real-time weather powered by Open-Meteo.
-    Requires ZERO API keys, ZERO login, and is completely free.
+    No key or sign-in needed.
     """
-    dest = _resolve_destination(city)
+    dest = _place(city)
     cache_key = f"weather_{city.lower()}"
     cached = _get_cached(cache_key)
     if cached:
@@ -383,15 +250,13 @@ def get_live_weather(
                     "source": "Open-Meteo",
                 }
     except Exception as exc:
-        logger.warning("Open-Meteo weather fetch timed out: %s", exc)
+        logger.warning("Weather fetch failed: %s", type(exc).__name__)
 
     result = {
         "city": dest["name"],
         "coordinates": {"lat": dest["lat"], "lon": dest["lon"]},
         "available": weather_data is not None,
         "weather": weather_data,
-        "auth_required": False,
-        "cost": "100% Free Open API",
     }
     _set_cached(cache_key, result)
     return result
@@ -399,12 +264,15 @@ def get_live_weather(
 
 @router.get("/flight-prices")
 def get_live_flight_prices(
-    origin: str = Query("DEL", min_length=3, max_length=3),
-    destination: str = Query("GOI", min_length=3, max_length=3),
+    origin: str = Query(..., min_length=2, max_length=60, description="City the traveler leaves from"),
+    destination: str = Query(..., min_length=2, max_length=60, description="City to fly to"),
     outbound_date: str = Query(..., description="YYYY-MM-DD"),
+    _user: dict[str, Any] = Depends(get_current_user),
 ):
-    origin_code = origin.strip().upper()
-    dest_code = destination.strip().upper()
+    outbound_date = _future_day(outbound_date, "departure date")
+    origin_code, dest_code = places.nearest_airport(_place(origin)), places.nearest_airport(_place(destination))
+    if origin_code == dest_code:
+        raise DomainError("Those two places share the same airport, so there is no flight to search for.")
     cache_key = f"flight_prices_{origin_code}_{dest_code}_{outbound_date}"
     cached = _get_cached(cache_key)
     if cached:
@@ -419,7 +287,7 @@ def get_live_flight_prices(
             "outbound_date": outbound_date,
             "currency": "INR",
             "flights": [],
-            "message": "Set SERPAPI_API_KEY in backend/.env to fetch live Indian flight fares.",
+            "message": "Live fares are off. Add SERPAPI_API_KEY to backend/.env to turn them on.",
         }
 
     params = {
@@ -457,7 +325,6 @@ def get_live_flight_prices(
                     "source": "serpapi_google_flights",
                 })
     except Exception as exc:
-        logger.warning("SerpApi Google Flights fetch failed: %s", exc)
         return {
             "configured": True,
             "source": "serpapi_error",
@@ -466,7 +333,7 @@ def get_live_flight_prices(
             "outbound_date": outbound_date,
             "currency": "INR",
             "flights": [],
-            "message": f"Live fare lookup failed: {exc}",
+            "message": _search_failed(exc),
         }
 
     result = {
@@ -478,17 +345,22 @@ def get_live_flight_prices(
         "currency": "INR",
         "flights": flights,
     }
-    _CACHE[cache_key] = (time.time() + 585.0, result)  # 10-min TTL for fare search
+    _CACHE[cache_key] = (time.time() + PRICE_CACHE_SECS - CACHE_TTL_SECS, result)  # 10-min TTL for fare search
     return result
 
 
 @router.get("/hotel-prices")
 def get_live_hotel_prices(
-    city: str = Query("Goa", min_length=2, max_length=60),
+    city: str = Query(..., min_length=2, max_length=60),
     check_in_date: str = Query(..., description="YYYY-MM-DD"),
     check_out_date: str = Query(..., description="YYYY-MM-DD"),
+    _user: dict[str, Any] = Depends(get_current_user),
 ):
-    city_name = city.strip().title()
+    check_in_date = _future_day(check_in_date, "check-in date")
+    check_out_date = _future_day(check_out_date, "check-out date")
+    if check_out_date <= check_in_date:
+        raise DomainError("Check-out must be after check-in.")
+    city_name = _place(city)["name"]
     cache_key = f"hotel_prices_{city_name.lower()}_{check_in_date}_{check_out_date}"
     cached = _get_cached(cache_key)
     if cached:
@@ -503,7 +375,7 @@ def get_live_hotel_prices(
             "check_out_date": check_out_date,
             "currency": "INR",
             "hotels": [],
-            "message": "Set SERPAPI_API_KEY in backend/.env to fetch live Indian hotel prices.",
+            "message": "Live hotel prices are off. Add SERPAPI_API_KEY to backend/.env to turn them on.",
         }
 
     params = {
@@ -540,7 +412,6 @@ def get_live_hotel_prices(
                     "source": "serpapi_google_hotels",
                 })
     except Exception as exc:
-        logger.warning("SerpApi Google Hotels fetch failed: %s", exc)
         return {
             "configured": True,
             "source": "serpapi_error",
@@ -549,7 +420,7 @@ def get_live_hotel_prices(
             "check_out_date": check_out_date,
             "currency": "INR",
             "hotels": [],
-            "message": f"Live hotel lookup failed: {exc}",
+            "message": _search_failed(exc),
         }
 
     result = {
@@ -561,6 +432,6 @@ def get_live_hotel_prices(
         "currency": "INR",
         "hotels": hotels,
     }
-    _CACHE[cache_key] = (time.time() + 585.0, result)  # 10-min TTL for hotel rates
+    _CACHE[cache_key] = (time.time() + PRICE_CACHE_SECS - CACHE_TTL_SECS, result)  # 10-min TTL for hotel rates
     return result
 

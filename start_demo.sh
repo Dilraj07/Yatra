@@ -1,118 +1,55 @@
 #!/bin/bash
-# ============================================================
-# Yatra — One-command demo startup script (macOS / Linux)
-# Run: bash start_demo.sh
-# ============================================================
+# Yatra: start everything for the demo with Docker.
+#   bash start_demo.sh           start (or restart) and keep the saved trips
+#   bash start_demo.sh --fresh   erase this app's saved data and load the demo trip with new dates
+set -euo pipefail
+cd "$(dirname "$0")"
 
-set -e
-BASE="$(cd "$(dirname "$0")" && pwd)"
-BLUE='\033[0;34m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; NC='\033[0m'
+say() { printf '\n%s\n' "$*"; }
+fail() { printf '\nCould not start: %s\n' "$*" >&2; exit 1; }
 
-echo -e "${BLUE}╔════════════════════════════════════╗${NC}"
-echo -e "${BLUE}║   यात्रा Yatra — Demo Startup       ║${NC}"
-echo -e "${BLUE}╚════════════════════════════════════╝${NC}"
+FRESH=false
+case "${1:-}" in
+  "") ;;
+  --fresh) FRESH=true ;;
+  *) fail "unknown option '$1'. Use --fresh or nothing." ;;
+esac
 
-# ── 1. PostgreSQL ─────────────────────────────────────────────
-echo -e "\n${YELLOW}[1/3] Checking PostgreSQL...${NC}"
-PG_BIN=""
-for dir in \
-  "/opt/homebrew/opt/postgresql@16/bin" \
-  "/opt/homebrew/opt/postgresql@15/bin" \
-  "/usr/lib/postgresql/16/bin" \
-  "/usr/lib/postgresql/15/bin" \
-  "/usr/local/bin" \
-  "/Applications/Postgres.app/Contents/Versions/latest/bin"; do
-  [ -x "$dir/pg_isready" ] && PG_BIN="$dir" && break
+command -v docker >/dev/null || fail "Docker is not installed. Get Docker Desktop from docker.com."
+docker info >/dev/null 2>&1 || fail "Docker is not running. Open Docker Desktop, wait for it to say it is running, then try again."
+
+if [ ! -f .env ]; then
+  cp .env.example .env
+  say "Created .env from .env.example. The app works without keys; add OPENAI_API_KEY for the AI planner."
+fi
+
+if $FRESH; then
+  say "This erases every trip, chat, payment and upload saved in the local Yatra database."
+  read -r -p "Type yes to continue: " answer
+  [ "$answer" = "yes" ] || fail "nothing was erased."
+  docker compose down -v
+fi
+
+say "Building and starting (the first time takes a few minutes)..."
+docker compose up --build -d || fail "see the message above. If a port is in use, change it in docker-compose.override.yml."
+
+# Ask Docker for the real ports, since docker-compose.override.yml may change them.
+port() { docker compose port "$1" "$2" | sed 's/.*://'; }
+WEB="http://localhost:$(port frontend 80)"
+API="http://localhost:$(port backend 8000)"
+
+say "Waiting for the app..."
+for _ in $(seq 1 60); do
+  if curl -fsS "$WEB/api/health/ready" >/dev/null 2>&1; then
+    say "Yatra is ready:  $WEB"
+    echo "API docs:        $API/docs"
+    echo "Demo accounts:   dilraj@yatra.local, arya@yatra.local, aarush@yatra.local, operator@asi.gov.in"
+    echo "Password:        yatra123"
+    echo "Stop it with:    docker compose stop"
+    if [ -z "${NO_OPEN:-}" ]; then open "$WEB" 2>/dev/null || xdg-open "$WEB" 2>/dev/null || true; fi
+    exit 0
+  fi
+  sleep 2
 done
-[ -z "$PG_BIN" ] && command -v pg_isready &>/dev/null && PG_BIN="$(dirname "$(command -v pg_isready)")"
-
-POSTGRES_OK=false
-if [ -z "$PG_BIN" ]; then
-  echo -e "${RED}PostgreSQL client tools not found.${NC}"
-  echo -e "   macOS: ${YELLOW}brew install postgresql@16 && brew services start postgresql@16${NC}"
-  echo -e "   Linux: ${YELLOW}sudo apt install postgresql && sudo systemctl start postgresql${NC}"
-  echo -e "   Or Docker: ${YELLOW}docker compose up --build${NC}"
-else
-  export PATH="$PG_BIN:$PATH"
-  if ! pg_isready -q; then
-    if [ "$(uname -s)" = "Darwin" ] && command -v brew &>/dev/null; then
-      brew services start postgresql@16 2>/dev/null || brew services start postgresql 2>/dev/null || true
-    elif command -v systemctl &>/dev/null; then
-      sudo systemctl start postgresql 2>/dev/null || true
-    fi
-    sleep 2
-  fi
-  if pg_isready -q; then
-    echo -e "${GREEN}PostgreSQL running${NC}"
-    createdb yatra_db 2>/dev/null || true
-    psql yatra_db -c "SELECT 1 FROM app_user LIMIT 1" &>/dev/null || {
-      echo "   Loading schema, seed, and migrations..."
-      psql yatra_db < "$BASE/database/schema.sql"
-      psql yatra_db < "$BASE/database/seed.sql"
-      for m in "$BASE"/database/migrations/*.sql; do
-        [ -f "$m" ] && psql yatra_db < "$m"
-      done
-      echo -e "${GREEN}   Database initialized${NC}"
-    }
-    POSTGRES_OK=true
-  else
-    echo -e "${RED}PostgreSQL not responding${NC}"
-  fi
-fi
-
-# ── 2. Backend ────────────────────────────────────────────────
-echo -e "\n${YELLOW}[2/3] Starting FastAPI backend...${NC}"
-pkill -f "uvicorn" 2>/dev/null || true
-sleep 1
-
-if $POSTGRES_OK; then
-  cd "$BASE/backend"
-  [ ! -f "$BASE/.env" ] && cp "$BASE/.env.example" "$BASE/.env"
-  pip3 install -r requirements.txt -q
-
-  export DATABASE_URL="${DATABASE_URL:-postgresql://$(whoami)@localhost:5432/yatra_db}"
-  export MONGO_URL="${MONGO_URL:-mongodb://localhost:27017}"
-  export MONGO_DB="${MONGO_DB:-yatra_nosql}"
-  export JWT_SECRET="${JWT_SECRET:-yatra-dev-jwt-secret}"
-
-  nohup uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload > /tmp/yatra_backend.log 2>&1 &
-  sleep 3
-  if lsof -i :8000 &>/dev/null; then
-    echo -e "${GREEN}Backend running -> http://localhost:8000/docs${NC}"
-  else
-    echo -e "${RED}Backend failed. Check /tmp/yatra_backend.log${NC}"
-  fi
-else
-  echo -e "${YELLOW}Skipping backend (no PostgreSQL). Enabling VITE_DEMO_MODE=true for frontend.${NC}"
-fi
-
-# ── 3. Frontend ───────────────────────────────────────────────
-echo -e "\n${YELLOW}[3/3] Starting React frontend...${NC}"
-pkill -f "vite" 2>/dev/null || true
-sleep 1
-cd "$BASE/frontend"
-if ! $POSTGRES_OK; then
-  export VITE_DEMO_MODE=true
-fi
-nohup npx vite --host 0.0.0.0 --port 5173 > /tmp/yatra_vite.log 2>&1 &
-sleep 3
-if lsof -i :5173 &>/dev/null; then
-  echo -e "${GREEN}Frontend running -> http://localhost:5173${NC}"
-else
-  echo -e "${RED}Frontend failed to start. Check /tmp/yatra_vite.log${NC}"
-fi
-
-# ── Summary ───────────────────────────────────────────────────
-echo -e "\n${BLUE}════════════════════════════════════${NC}"
-echo -e "${GREEN}Frontend:   http://localhost:5173${NC}"
-if $POSTGRES_OK; then
-  echo -e "${GREEN}API Docs:   http://localhost:8000/docs${NC}"
-  echo -e "${GREEN}Login:      arya@yatra.local / yatra123${NC}"
-  echo -e "${GREEN}Organizer:  dilraj@yatra.local / yatra123${NC}"
-else
-  echo -e "${YELLOW}Demo Mode:  VITE_DEMO_MODE=true (offline mock data)${NC}"
-fi
-echo -e "${BLUE}════════════════════════════════════${NC}"
-
-sleep 1
-open http://localhost:5173 2>/dev/null || xdg-open http://localhost:5173 2>/dev/null || true
+docker compose logs --tail 30 backend
+fail "the server did not answer within two minutes. Its last messages are above."

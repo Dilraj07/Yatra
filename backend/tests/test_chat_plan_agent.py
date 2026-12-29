@@ -1,11 +1,16 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import date, timedelta
 
 import psycopg
 from fastapi.testclient import TestClient
 
 from app.core.config import settings
 from app.main import app
+
+
+# Ticket slots are published for the next 90 days, so test trips sit inside that window.
+START = date.today() + timedelta(days=30)
+END = START + timedelta(days=3)
 
 
 def _login(client: TestClient, email: str, password: str = "yatra123") -> dict:
@@ -40,8 +45,8 @@ def _create_two_member_trip(client: TestClient, h1: dict[str, str], u2: dict, ti
         headers=h1,
         json={
             "title": title,
-            "start_date": "2027-06-10",
-            "end_date": "2027-06-13",
+            "start_date": str(START),
+            "end_date": str(END),
             "quorum_pct": 60,
             "budget_ceiling": 18000,
             "joining_city": "Bengaluru",
@@ -78,7 +83,7 @@ def test_chat_plan_agent_full_lifecycle():
             h1 = _headers(u1["token"])
             h2 = _headers(u2["token"])
 
-            trip_id, conv_id = _create_two_member_trip(client, h1, u2, "Pytest Hampi Rail Plan")
+            trip_id, conv_id = _create_two_member_trip(client, h1, u2, "Pytest Agra Rail Plan")
             created_trips.append(trip_id)
             created_convs.append(conv_id)
 
@@ -102,7 +107,7 @@ def test_chat_plan_agent_full_lifecycle():
             draft_msg = client.post(
                 f"/api/chat/conversations/{conv_id}/messages",
                 headers=h1,
-                json={"body": "@copilot plan a 3-day Hampi trip by train under 15000"},
+                json={"body": "@copilot plan a 4-day Agra trip by train under 60000"},
             )
             assert draft_msg.status_code == 201, draft_msg.text
             agent_body = draft_msg.json()["agent_message"]["body"]
@@ -123,7 +128,7 @@ def test_chat_plan_agent_full_lifecycle():
             )
             assert followup_plane.status_code == 201, followup_plane.text
             assert followup_plane.json()["proposed_task"] is None
-            assert "FLIGHT" in followup_plane.json()["agent_message"]["body"]
+            assert "Flight" in followup_plane.json()["agent_message"]["body"]
             snap1b = client.get(f"/api/itineraries/trip/{trip_id}/snapshot", headers=h1).json()
             assert any(l["kind"] == "FLIGHT" for l in snap1b["active_itinerary"]["legs"])
 
@@ -135,6 +140,9 @@ def test_chat_plan_agent_full_lifecycle():
             assert followup_car.status_code == 201
             assert followup_car.json()["proposed_task"] is None
             assert "Car" in followup_car.json()["agent_message"]["body"]
+
+            # Flying leaves free days, so there is room for another visit
+            client.post(f"/api/chat/conversations/{conv_id}/messages", headers=h1, json={"body": "make it by plane"})
 
             # 2) Propose adding a seeded POI spot + holding tickets
             spot_msg = client.post(
@@ -163,14 +171,29 @@ def test_chat_plan_agent_full_lifecycle():
             winner = next(r.json() for r in res_list if r.status_code == 200)
             assert winner["created_leg"] is not None
             leg_id = winner["created_leg"]["leg_id"]
+            hold_id = winner["hold"]["hold_id"]
             assert winner["hold"] is not None
             assert winner["hold"]["state"] == "HELD"
 
-            # 3) Reschedule the added leg via chat proposal & confirm
-            resched_msg = client.post(
+            # 3) A ticketed visit has a fixed time, so moving it is refused with the reason
+            fixed = client.post(
                 f"/api/chat/conversations/{conv_id}/messages",
                 headers=h1,
                 json={"body": f"@copilot move leg #{leg_id} to 4 pm"},
+            ).json()
+            assert fixed["plan_action"] is None
+            assert "fixed ticket time" in fixed["agent_message"]["body"]
+
+            # An untimed stop can be moved, once confirmed
+            free = client.post(f"/api/itineraries/{winner['created_leg']['itinerary_id']}/legs", headers=h1, json={
+                "kind": "ACTIVITY", "title": "Marble workshop", "est_cost_inr": 0,
+                "span_start": f"{START + timedelta(days=1)}T19:30:00+05:30", "span_end": f"{START + timedelta(days=1)}T20:00:00+05:30",
+            })
+            assert free.status_code == 201, free.text
+            resched_msg = client.post(
+                f"/api/chat/conversations/{conv_id}/messages",
+                headers=h1,
+                json={"body": f"@copilot move leg #{free.json()['leg_id']} to 8:15 pm"},
             )
             assert resched_msg.status_code == 201
             r_pa = resched_msg.json()["plan_action"]
@@ -197,8 +220,10 @@ def test_chat_plan_agent_full_lifecycle():
                 json={"action": "CONFIRM"},
             )
             assert rem_conf.status_code == 200, rem_conf.text
+            holds = client.get(f"/api/inventory/holds?trip_id={trip_id}", headers=h1).json()
+            assert next(h for h in holds if h["hold_id"] == hold_id)["state"] == "RELEASED"
 
-            # 5) Group acceptance: ALL members in group must accept to proceed
+            # 5) The vote needs 60% of 2 members, which is both of them
             prop_res = client.post(f"/api/chat/conversations/{conv_id}/plan/propose", headers=h1)
             assert prop_res.status_code == 200, prop_res.text
             proposal_id = prop_res.json()["proposal"]["proposal_id"]
@@ -211,7 +236,7 @@ def test_chat_plan_agent_full_lifecycle():
             )
             assert v1.status_code == 200
             assert v1.json()["agent_message"] is None
-            assert v1.json()["readiness"]["all_members_accepted"] is False
+            assert v1.json()["readiness"]["quorum_met"] is False
 
             fin_blocked = client.post(f"/api/chat/conversations/{conv_id}/plan/finalize", headers=h1)
             assert fin_blocked.status_code == 409
@@ -224,7 +249,7 @@ def test_chat_plan_agent_full_lifecycle():
             )
             assert v2_rej.status_code == 200
             assert v2_rej.json()["agent_message"] is not None
-            assert v2_rej.json()["readiness"]["all_members_accepted"] is False
+            assert v2_rej.json()["readiness"]["quorum_met"] is False
             assert client.post(f"/api/chat/conversations/{conv_id}/plan/finalize", headers=h1).status_code == 409
 
             # Second member switches to APPROVE -> 2/2 accepted -> finalize succeeds
@@ -235,7 +260,7 @@ def test_chat_plan_agent_full_lifecycle():
             )
             assert v2.status_code == 200
             assert v2.json()["agent_message"] is not None
-            assert v2.json()["readiness"]["all_members_accepted"] is True
+            assert v2.json()["readiness"]["quorum_met"] is True
 
             fin_ok = client.post(f"/api/chat/conversations/{conv_id}/plan/finalize", headers=h1)
             assert fin_ok.status_code == 200, fin_ok.text
@@ -264,7 +289,7 @@ def test_goal1_rbac_oversell_gist_overlap_holds_and_realtime():
             d_res = client.post(
                 f"/api/chat/conversations/{conv_id}/messages",
                 headers=h1,
-                json={"body": "@copilot plan a Hampi trip by bus"},
+                json={"body": "@copilot plan a 4 day trip to Agra by flight"},
             )
             assert d_res.status_code == 201
             snap = client.get(f"/api/itineraries/trip/{trip_id}/snapshot", headers=h1).json()
@@ -274,11 +299,20 @@ def test_goal1_rbac_oversell_gist_overlap_holds_and_realtime():
             # 1) Non-member (Aarush) blocked from listing or responding to plan actions (403)
             assert client.get(f"/api/chat/conversations/{conv_id}/plan-actions", headers=h3).status_code == 403
 
+            # A full plan says what is in the way instead of offering something that cannot be confirmed
+            full = client.post(
+                f"/api/chat/conversations/{conv_id}/messages", headers=h1, json={"body": "@copilot add Agra Fort to plan"},
+            ).json()
+            assert full["plan_action"] is None and "clashes with" in full["agent_message"]["body"]
+            for leg in snap["active_itinerary"]["legs"]:
+                if leg["kind"] == "ATTRACTION" and not leg["slot_id"]:
+                    assert client.delete(f"/api/itineraries/legs/{leg['leg_id']}", headers=h1).status_code in (200, 204)
+
             # 2) Regular MEMBER (Arya) cannot confirm Dilraj's ADD_SPOT proposal (403)
             spot_res = client.post(
                 f"/api/chat/conversations/{conv_id}/messages",
                 headers=h1,
-                json={"body": "@copilot add Taj Mahal Night Viewing to plan"},
+                json={"body": "@copilot add Agra Fort to plan"},
             )
             assert spot_res.status_code == 201
             spot_aid = spot_res.json()["plan_action"]["action_id"]
@@ -325,26 +359,29 @@ def test_goal1_rbac_oversell_gist_overlap_holds_and_realtime():
 
             # 4) Standalone Ticket Hold + Oversell Protection + Release Hold
             slots_before = client.get("/api/inventory/slots").json()
-            taj_slot = next(s for s in slots_before if "Taj Mahal" in s["poi_name"])
-            taken_before = int(taj_slot["seats_taken"])
+            fort_slot = next(s for s in slots_before if s["slot_id"] == spot_res.json()["plan_action"]["slot_id"])
 
-            # Oversell (999 seats) rejected by PostgreSQL chk_capacity_no_oversell (23514 -> 409)
+            # The assistant refuses an impossible count before offering anything to confirm
             over_msg = client.post(
                 f"/api/chat/conversations/{conv_id}/messages",
                 headers=h1,
-                json={"body": "@copilot hold 999 tickets for Taj Mahal Night Viewing"},
+                json={"body": "@copilot hold 999 tickets for Agra Fort"},
             )
             assert over_msg.status_code == 201
-            over_aid = over_msg.json()["plan_action"]["action_id"]
-            over_resp = client.post(
-                f"/api/chat/plan-actions/{over_aid}/respond",
-                headers=h1,
-                json={"action": "CONFIRM"},
-            )
-            assert over_resp.status_code == 409
-            # Action resets cleanly to PENDING_CONFIRMATION on failure
-            actions_after_fail = client.get(f"/api/chat/conversations/{conv_id}/plan-actions", headers=h1).json()["plan_actions"]
-            assert any(a["action_id"] == over_aid and a["status"] == "PENDING_CONFIRMATION" for a in actions_after_fail)
+            assert over_msg.json()["plan_action"] is None
+            assert "999 seats is too many" in over_msg.json()["agent_message"]["body"]
+
+            # PostgreSQL refuses it too (chk_capacity_no_oversell, 23514 -> 409) when asked directly
+            itin_leg = client.post(f"/api/itineraries/{itin_id}/legs", headers=h1, json={
+                "kind": "ATTRACTION", "title": "Agra Fort", "slot_id": fort_slot["slot_id"],
+                "span_start": fort_slot["window_start"], "span_end": fort_slot["window_end"],
+            })
+            assert itin_leg.status_code == 201, itin_leg.text
+            over_resp = client.post("/api/inventory/holds", headers=h1, json={
+                "slot_id": fort_slot["slot_id"], "leg_id": itin_leg.json()["leg_id"], "seats": 999,
+            })
+            assert over_resp.status_code == 409, over_resp.text
+            assert over_resp.json()["detail"]["constraint"] == "chk_capacity_no_oversell"
 
             # Valid hold (2 seats) + real-time WS broadcast check
             with client.websocket_connect("/api/chat/live", subprotocols=["yatra.chat", f"bearer.{u2['token']}"]) as sock2:
@@ -354,10 +391,14 @@ def test_goal1_rbac_oversell_gist_overlap_holds_and_realtime():
                 hold_msg = client.post(
                     f"/api/chat/conversations/{conv_id}/messages",
                     headers=h1,
-                    json={"body": "@copilot hold 2 tickets for Taj Mahal Night Viewing"},
+                    json={"body": "@copilot hold 2 tickets for Agra Fort"},
                 )
                 assert hold_msg.status_code == 201
                 hold_aid = hold_msg.json()["plan_action"]["action_id"]
+                # The held slot is the visit already in the plan, not some other time
+                held_slot = hold_msg.json()["plan_action"]["slot_id"]
+                fort_slot = next(x for x in slots_before if x["slot_id"] == held_slot)
+                assert held_slot in {l["slot_id"] for l in snap["active_itinerary"]["legs"]}
 
                 hold_conf = client.post(
                     f"/api/chat/plan-actions/{hold_aid}/respond",
@@ -378,8 +419,8 @@ def test_goal1_rbac_oversell_gist_overlap_holds_and_realtime():
                 assert "plan_action_updated" in seen_events
 
             slots_after_hold = client.get("/api/inventory/slots").json()
-            taj_after_hold = next(s for s in slots_after_hold if int(s["slot_id"]) == int(taj_slot["slot_id"]))
-            assert int(taj_after_hold["seats_taken"]) == taken_before + 2
+            fort_after_hold = next(s for s in slots_after_hold if int(s["slot_id"]) == int(fort_slot["slot_id"]))
+            assert int(fort_after_hold["seats_taken"]) == int(fort_slot["seats_taken"]) + 2
 
             # Release ticket hold via chat
             rel_msg = client.post(
@@ -398,22 +439,31 @@ def test_goal1_rbac_oversell_gist_overlap_holds_and_realtime():
             assert rel_conf.json()["hold"]["state"] == "RELEASED"
 
             slots_after_rel = client.get("/api/inventory/slots").json()
-            taj_after_rel = next(s for s in slots_after_rel if int(s["slot_id"]) == int(taj_slot["slot_id"]))
-            assert int(taj_after_rel["seats_taken"]) == taken_before
+            fort_after_rel = next(s for s in slots_after_rel if int(s["slot_id"]) == int(fort_slot["slot_id"]))
+            assert int(fort_after_rel["seats_taken"]) == int(fort_slot["seats_taken"])
+
+            # A 38-hour train would miss a ticketed visit, so the switch is not even offered
+            missed = client.post(
+                f"/api/chat/conversations/{conv_id}/messages", headers=h1, json={"body": "@copilot switch to train"},
+            ).json()
+            assert missed["plan_action"] is None and "would miss" in missed["agent_message"]["body"]
+            for leg in client.get(f"/api/itineraries/trip/{trip_id}/snapshot", headers=h1).json()["active_itinerary"]["legs"]:
+                if leg["slot_id"]:
+                    assert client.delete(f"/api/itineraries/legs/{leg['leg_id']}", headers=h1).status_code in (200, 204)
 
             # 5) Transport change on PROPOSED itinerary creates CONFIRM card (never silent edit)
             client.post(f"/api/chat/conversations/{conv_id}/plan/propose", headers=h1)
             prop_swap = client.post(
                 f"/api/chat/conversations/{conv_id}/messages",
                 headers=h1,
-                json={"body": "@copilot switch to flight"},
+                json={"body": "@copilot switch to train"},
             )
             assert prop_swap.status_code == 201
             swap_pa = prop_swap.json()["plan_action"]
             assert swap_pa is not None
             assert swap_pa["action_type"] == "CHANGE_TRANSPORT"
             assert swap_pa["status"] == "PENDING_CONFIRMATION"
-            # Apply it and verify leg updated to FLIGHT
+            # Apply it and verify the travel legs changed
             swap_ok = client.post(
                 f"/api/chat/plan-actions/{swap_pa['action_id']}/respond",
                 headers=h1,
@@ -421,7 +471,7 @@ def test_goal1_rbac_oversell_gist_overlap_holds_and_realtime():
             )
             assert swap_ok.status_code == 200
             snap_after_swap = client.get(f"/api/itineraries/trip/{trip_id}/snapshot", headers=h1).json()
-            assert any(l["kind"] == "FLIGHT" for l in snap_after_swap["active_itinerary"]["legs"])
+            assert any(l["kind"] == "TRANSFER" for l in snap_after_swap["active_itinerary"]["legs"])
 
             # 6) CONFIRMED itinerary blocks direct leg edits/deletes (409)
             prop_id = snap_after_swap["active_proposal"]["proposal_id"]
@@ -484,16 +534,18 @@ def test_standalone_group_chat_delhi_plan_date_budget_and_cost():
             assert d2["agent_message"] is not None
             assert "Flight" in d2["agent_message"]["body"]
 
-            # 3) Date + Budget update (with 'DECEMEBER' typo): updates preferences instead of canned Budget Check
+            # 3) New date and budget together: the plan is redone for them
+            later = START + timedelta(days=7)
             m3 = client.post(
                 f"/api/chat/conversations/{conv_id}/messages",
                 headers=h1,
-                json={"body": "@copilot 12TH DECEMEBER 2026, BUDGET IS 50000"},
+                json={"body": f"@copilot {later.day}TH {later:%B %Y}, BUDGET IS 50000".upper()},
             )
             assert m3.status_code == 201
             d3 = m3.json()
             assert d3["agent_message"] is not None
-            assert "12 Dec 2026" in d3["agent_message"]["body"]
+            window = client.get(f"/api/trips/{trip_id}", headers=h1).json()["trip"]
+            assert window["start_date"] == str(later)
             assert "50,000" in d3["agent_message"]["body"]
             assert "Within Budget" in d3["agent_message"]["body"]
 
@@ -511,3 +563,67 @@ def test_standalone_group_chat_delhi_plan_date_budget_and_cost():
             assert "Not Started" not in d4["agent_message"]["body"]
     finally:
         _cleanup(created_trips, created_convs)
+
+
+def test_planner_add_request_extends_the_latest_plan():
+    """'Add a cafe' keeps the existing plan and appends the cafe, as a new draft version."""
+    created_trips: list[int] = []
+    try:
+        with TestClient(app) as client:
+            u1 = _login(client, "dilraj@yatra.local")
+            u2 = _login(client, "arya@yatra.local")
+            h1 = _headers(u1["token"])
+            trip_id, _ = _create_two_member_trip(client, h1, u2, "Pytest Hampi Cafe")
+            created_trips.append(trip_id)
+
+            def draft(prompt: str) -> list[dict]:
+                res = client.post("/api/itineraries/ai-draft", headers=h1, json={"trip_id": trip_id, "prompt": prompt})
+                assert res.status_code == 201, res.text
+                return res.json()["legs"]
+
+            before = draft("plan a trip to Hampi by train")
+            after = draft("Add a cafe")
+
+            assert sorted(leg["title"] for leg in after) == sorted([leg["title"] for leg in before] + ["Cafe in Hampi"])
+            assert [leg["span_start"] for leg in after] == sorted(leg["span_start"] for leg in after)
+            assert next(leg for leg in after if leg["title"] == "Cafe in Hampi")["kind"] == "ACTIVITY"
+            window = client.get(f"/api/trips/{trip_id}", headers=h1).json()
+            day = START + timedelta(days=2)
+            again = draft(f"add dinner by the river on {day.day} {day:%B %Y}")
+            dinner = next(leg for leg in again if leg["title"] == "Dinner by the river in Hampi")
+            assert str(dinner["span_start"]).startswith(str(day))
+
+            # A date outside the trip is refused, and the trip itself is left alone
+            outside = client.post("/api/itineraries/ai-draft", headers=h1, json={
+                "trip_id": trip_id, "prompt": f"add dinner on {END + timedelta(days=30):%d %B %Y}",
+            })
+            assert outside.status_code == 400, outside.text
+            assert client.get(f"/api/trips/{trip_id}", headers=h1).json() == window
+    finally:
+        _cleanup(created_trips, [])
+
+
+def test_make_it_cheaper_revises_the_plan_and_its_hotel():
+    trip_ids: list[int] = []
+    with TestClient(app) as client:
+        h1 = _headers(_login(client, "dilraj@yatra.local")["token"])
+        arya = _login(client, "arya@yatra.local")
+        trip_id, conv_id = _create_two_member_trip(client, h1, arya, "Agra on a budget")
+        trip_ids.append(trip_id)
+        try:
+            def ask(body: str, headers: dict[str, str]) -> dict:
+                res = client.post(f"/api/chat/conversations/{conv_id}/messages", headers=headers, json={"body": body})
+                assert res.status_code == 201, res.text
+                snap = client.get(f"/api/itineraries/trip/{trip_id}/snapshot", headers=h1).json()
+                return snap["active_itinerary"]
+
+            def hotel(plan: dict) -> float:
+                return sum(float(l["est_cost_inr"]) for l in plan["legs"] if l["kind"] == "HOTEL")
+
+            first = ask("@copilot plan a 4 day Agra trip", h1)
+            # Any member may ask for another draft, not just the organizer
+            second = ask("@copilot make it cheaper", _headers(arya["token"]))
+            assert second["itinerary_id"] != first["itinerary_id"]
+            assert 0 < hotel(second) < hotel(first)
+        finally:
+            _cleanup(trip_ids, [conv_id])

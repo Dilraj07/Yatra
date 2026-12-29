@@ -38,6 +38,20 @@ PG_RULE_MAP: dict[str, tuple[str, int, str]] = {
 }
 
 
+# What the person sees. The database's own text is passed on separately as `db_message`.
+PLAIN_MESSAGES: dict[str, str] = {
+    "P0001": "Not enough members have approved this plan yet.",
+    "P0002": "The shares of this expense do not add up to the amount paid.",
+    "excl_leg_participant_no_overlap": "Someone in the group is already busy at that time. Pick a different time.",
+    "excl_capacity_slot_window": "This place already has a ticket slot that overlaps that time.",
+    "chk_capacity_no_oversell": "There are not enough seats left for that.",
+    "23P01": "That time overlaps something that is already booked.",
+    "23514": "One of the values is not allowed.",
+    "23505": "That already exists.",
+    "23503": "Something this refers to no longer exists. Refresh and try again.",
+}
+
+
 def build_pg_error_payload(exc: psycopg.Error) -> tuple[int, dict[str, Any]]:
     sqlstate = getattr(exc, "sqlstate", None)
     diag = getattr(exc, "diag", None)
@@ -47,13 +61,17 @@ def build_pg_error_payload(exc: psycopg.Error) -> tuple[int, dict[str, Any]]:
     code, status_code, rule_name = PG_RULE_MAP.get(
         sqlstate or "", ("DATABASE_ERROR", 400, "PostgreSQL Constraint")
     )
+    if sqlstate == "23514" and constraint != "chk_capacity_no_oversell":
+        code, status_code, rule_name = "CHECK_VIOLATION", 422, "CHECK Constraint"
+    plain = PLAIN_MESSAGES.get(constraint or "") or PLAIN_MESSAGES.get(sqlstate or "")
     return status_code, {
         "detail": {
             "error_code": code,
             "sqlstate": sqlstate,
             "enforced_by": rule_name,
             "constraint": constraint,
-            "message": message or str(exc),
+            "message": plain or "The database could not save that.",
+            "db_message": message or str(exc),
         }
     }
 

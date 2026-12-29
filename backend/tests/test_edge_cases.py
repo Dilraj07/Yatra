@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 import pytest
@@ -8,15 +8,24 @@ from app.core.config import settings
 from app.core.exceptions import DomainError, UnauthorizedError
 from app.main import app
 
+SOON = date.today() + timedelta(days=20)
+LATER = SOON + timedelta(days=2)
+
+
+def _signed_in() -> TestClient:
+    from app.core.security import create_access_token
+
+    return TestClient(app, headers={"Authorization": f"Bearer {create_access_token(1, 'dilraj@yatra.local', 'Dilraj Singh')}"})
+
 
 def test_radar_flight_prices_unconfigured_and_parsed_with_cache(monkeypatch):
     import app.routers.radar as radar_mod
 
     radar_mod._CACHE.clear()
     monkeypatch.setattr(radar_mod.settings, "serpapi_api_key", "")
-    client = TestClient(app)
+    client = _signed_in()
 
-    unconf = client.get("/api/radar/flight-prices?origin=del&destination=goi&outbound_date=2026-12-18")
+    unconf = client.get(f"/api/radar/flight-prices?origin=del&destination=goi&outbound_date={SOON}")
     assert unconf.status_code == 200
     assert unconf.json()["configured"] is False
     assert unconf.json()["origin"] == "DEL"
@@ -64,8 +73,8 @@ def test_radar_flight_prices_unconfigured_and_parsed_with_cache(monkeypatch):
     monkeypatch.setattr(radar_mod.settings, "serpapi_api_key", "serp_test_key")
     monkeypatch.setattr(radar_mod.httpx, "Client", FakeClient)
 
-    r1 = client.get("/api/radar/flight-prices?origin=del&destination=goi&outbound_date=2026-12-18")
-    r2 = client.get("/api/radar/flight-prices?origin=DEL&destination=GOI&outbound_date=2026-12-18")
+    r1 = client.get(f"/api/radar/flight-prices?origin=del&destination=goi&outbound_date={SOON}")
+    r2 = client.get(f"/api/radar/flight-prices?origin=DEL&destination=GOI&outbound_date={SOON}")
     assert r1.status_code == 200 and r2.status_code == 200
     assert calls["n"] == 1
     body = r1.json()
@@ -115,18 +124,18 @@ def test_radar_hotel_prices_parsed_and_error_fallback(monkeypatch):
         def get(self, url, params=None):
             raise RuntimeError("upstream timeout")
 
-    client = TestClient(app)
+    client = _signed_in()
     radar_mod._CACHE.clear()
     monkeypatch.setattr(radar_mod.settings, "serpapi_api_key", "serp_test_key")
     monkeypatch.setattr(radar_mod.httpx, "Client", OkClient)
 
-    ok = client.get("/api/radar/hotel-prices?city=goa&check_in_date=2026-12-18&check_out_date=2026-12-20")
+    ok = client.get(f"/api/radar/hotel-prices?city=goa&check_in_date={SOON}&check_out_date={LATER}")
     assert ok.status_code == 200
     assert ok.json()["hotels"][0]["price_per_night_inr"] == 14500
 
     radar_mod._CACHE.clear()
     monkeypatch.setattr(radar_mod.httpx, "Client", FailingClient)
-    err = client.get("/api/radar/hotel-prices?city=goa&check_in_date=2026-12-18&check_out_date=2026-12-20")
+    err = client.get(f"/api/radar/hotel-prices?city=goa&check_in_date={SOON}&check_out_date={LATER}")
     assert err.status_code == 200
     assert err.json()["source"] == "serpapi_error"
     assert err.json()["hotels"] == []
@@ -333,6 +342,7 @@ def test_init_db_skips_mongo_when_url_blank(monkeypatch):
 
     monkeypatch.setattr(db_mod, "ConnectionPool", lambda **kwargs: "fake-pool")
     monkeypatch.setattr(db_mod, "ensure_chat_schema", lambda: None)
+    monkeypatch.setattr(db_mod, "publish_demo_slots", lambda: 0)
     monkeypatch.setattr(db_mod.settings, "mongo_url", "   ")
 
     db_mod.init_db()
@@ -345,17 +355,15 @@ def test_init_db_skips_mongo_when_url_blank(monkeypatch):
 
 
 def test_radar_resolves_jaipur_and_unknown_city_via_geocoding(monkeypatch):
-    import app.routers.radar as radar_mod
-
-    radar_mod._CACHE.clear()
-    assert radar_mod._resolve_destination("jaipur")["name"] == "Jaipur"
-    assert radar_mod._resolve_destination("Agra Expedition")["name"] == "Agra"
+    from app.services import places
+    assert places.resolve_destination("jaipur")["name"] == "Jaipur"
+    assert places.resolve_destination("Agra Expedition")["name"] == "Agra"
 
     class FakeResp:
         status_code = 200
 
         def json(self):
-            return {"results": [{"name": "Rishikesh", "latitude": 30.0869, "longitude": 78.2676}]}
+            return {"results": [{"name": "Coorg", "latitude": 12.4244, "longitude": 75.7382}]}
 
     class FakeClient:
         def __init__(self, *args, **kwargs):
@@ -370,10 +378,10 @@ def test_radar_resolves_jaipur_and_unknown_city_via_geocoding(monkeypatch):
         def get(self, *args, **kwargs):
             return FakeResp()
 
-    monkeypatch.setattr(radar_mod.httpx, "Client", FakeClient)
-    rishikesh = radar_mod._resolve_destination("Rishikesh")
-    assert rishikesh["name"] == "Rishikesh"
-    assert abs(rishikesh["lat"] - 30.0869) < 0.01
+    monkeypatch.setattr(places.httpx, "Client", FakeClient)
+    coorg = places.resolve_destination("Coorg")
+    assert coorg["name"] == "Coorg"
+    assert abs(coorg["lat"] - 12.4244) < 0.01
 
 
 def test_trips_grouped_overview_scopes_data_per_trip():
@@ -386,7 +394,7 @@ def test_trips_grouped_overview_scopes_data_per_trip():
 
         users = user_repo.list_users()
         user_id = int(users[0]["user_id"])
-        tok = create_access_token(user_id, users[0]["email"], users[0]["full_name"])
+        tok = create_access_token(user_id, "someone@yatra.local", users[0]["full_name"])
         expected_trips = trip_repo.list_trips(user_id)
 
         r_auth = client.get(

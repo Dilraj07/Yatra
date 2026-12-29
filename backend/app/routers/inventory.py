@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends
 
 from app.core.db import get_pg_conn
 from app.core.exceptions import DomainError, NotFoundError
-from app.core.security import get_current_user
+from app.core.security import get_current_user, require_operator
 from app.repositories import inventory_repo, itinerary_repo
 from app.schemas.inventory import HoldCreate, PoiCreate, SlotCreate
 from app.services import inventory_service, trip_service
@@ -21,13 +21,13 @@ def list_pois():
 
 
 @router.post("/pois", status_code=201)
-def create_poi(payload: PoiCreate, _user: dict = Depends(get_current_user)):
+def create_poi(payload: PoiCreate, _user: dict = Depends(require_operator)):
     return inventory_service.create_poi(payload)
 
 
 @router.get("/slots")
-def list_slots():
-    return inventory_repo.list_slots()
+def list_slots(include_past: bool = False):
+    return inventory_repo.list_slots(include_past)
 
 
 @router.get("/trip/{trip_id}/slots")
@@ -37,7 +37,7 @@ def list_trip_slots(trip_id: int, user: dict = Depends(get_current_user)):
 
 
 @router.post("/slots", status_code=201)
-def create_slot(payload: SlotCreate, _user: dict = Depends(get_current_user)):
+def create_slot(payload: SlotCreate, _user: dict = Depends(require_operator)):
     return inventory_service.create_slot(payload)
 
 

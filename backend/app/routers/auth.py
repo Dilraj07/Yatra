@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from app.core.security import get_current_user
 from app.repositories import user_repo
 from app.schemas.auth import ClerkSyncRequest, LoginRequest, RegisterRequest
 from app.services import auth_service
@@ -35,6 +36,6 @@ def clerk_sync(
 
 
 @router.get("/users")
-def list_users():
+def list_users(_user: dict = Depends(get_current_user)):
     return user_repo.list_users()
 

@@ -1,12 +1,18 @@
 from typing import Any
 
 from app.core.exceptions import ConflictError, DomainError, NotFoundError
-from app.repositories import itinerary_repo
+from app.repositories import expense_repo, itinerary_repo
 from app.schemas.itinerary import ItineraryCreate, LegCreate, LegUpdate, ParticipantAdd
 
 
 def create_itinerary(payload: ItineraryCreate) -> dict[str, Any]:
     return itinerary_repo.create_itinerary(payload.trip_id, payload.summary.strip())
+
+
+def _all_member_ids(itinerary_id: int) -> list[int]:
+    """Activities are for the whole group unless specific people are chosen."""
+    itin = itinerary_repo.get_itinerary(itinerary_id)
+    return expense_repo.list_trip_member_ids(int(itin["trip_id"])) if itin else []
 
 
 def add_leg(itinerary_id: int, payload: LegCreate) -> dict[str, Any]:
@@ -22,7 +28,7 @@ def add_leg(itinerary_id: int, payload: LegCreate) -> dict[str, Any]:
         span_end=payload.span_end,
         est_cost_inr=payload.est_cost_inr,
         supplier_meta=payload.supplier_meta,
-        participant_ids=payload.participant_ids,
+        participant_ids=payload.participant_ids or _all_member_ids(itinerary_id),
     )
 
 

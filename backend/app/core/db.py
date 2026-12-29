@@ -53,6 +53,7 @@ def ensure_chat_schema() -> None:
         "003_agent_plan_orchestration.sql",
         "004_payment_system.sql",
         "005_chat_email_invitations.sql",
+        "006_demo_integrity.sql",
     ):
         sql_path = _MIGRATIONS_DIR / filename
         if not sql_path.exists():
@@ -67,6 +68,20 @@ def ensure_chat_schema() -> None:
             if not settings.allow_sandbox_fallback:
                 raise RuntimeError(f"Migration {filename} failed in strict mode: {exc}") from exc
             logger.warning("Migration %s skipped/deferred: %s", filename, exc)
+
+
+def publish_demo_slots() -> int:
+    """Keep the demo monuments bookable for the coming weeks."""
+    if pg_pool is None or not settings.demo_slot_days:
+        return 0
+    try:
+        with pg_pool.connection(timeout=settings.pg_pool_timeout_secs) as conn:
+            added = conn.execute("SELECT fn_publish_demo_slots(%s) AS n", (settings.demo_slot_days,)).fetchone()["n"]
+            conn.commit()
+        return added
+    except psycopg.Error as exc:
+        logger.warning("Demo ticket slots were not refreshed: %s", exc)
+        return 0
 
 
 def _normalized_database_url() -> str:
@@ -115,6 +130,7 @@ def init_db() -> None:
         open=True,
     )
     ensure_chat_schema()
+    publish_demo_slots()
     mongo_client = (
         MongoClient(settings.mongo_url, serverSelectionTimeoutMS=1500)
         if settings.mongo_url.strip()
