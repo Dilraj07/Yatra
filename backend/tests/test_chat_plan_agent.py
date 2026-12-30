@@ -103,11 +103,13 @@ def test_chat_plan_agent_full_lifecycle():
                 assert casual_msg.json()["proposed_task"] is None
                 assert casual_msg.json()["plan_action"] is None
 
-            # 1) Draft full plan via chat with train transport (non-flight)
+            # 1) A member can draft, even if they suggest a date outside the trip window.
+            original_trip = client.get(f"/api/trips/{trip_id}", headers=h1).json()["trip"]
+            later = END + timedelta(days=7)
             draft_msg = client.post(
                 f"/api/chat/conversations/{conv_id}/messages",
-                headers=h1,
-                json={"body": "@copilot plan a 4-day Agra trip by train under 60000"},
+                headers=h2,
+                json={"body": f"@copilot plan a 4-day trip to Agra starting {later} by train under 60000"},
             )
             assert draft_msg.status_code == 201, draft_msg.text
             agent_body = draft_msg.json()["agent_message"]["body"]
@@ -116,6 +118,8 @@ def test_chat_plan_agent_full_lifecycle():
             assert len(agent_body.splitlines()) <= 7
 
             snap1 = client.get(f"/api/itineraries/trip/{trip_id}/snapshot", headers=h1).json()
+            for field in ("start_date", "end_date", "group_budget_inr"):
+                assert snap1["trip"][field] == original_trip[field]
             assert snap1["readiness"]["has_itinerary"] is True
             assert snap1["readiness"]["leg_count"] >= 2
             assert any(l["kind"] == "TRANSFER" for l in snap1["active_itinerary"]["legs"])
@@ -224,7 +228,7 @@ def test_chat_plan_agent_full_lifecycle():
             assert next(h for h in holds if h["hold_id"] == hold_id)["state"] == "RELEASED"
 
             # 5) The vote needs 60% of 2 members, which is both of them
-            prop_res = client.post(f"/api/chat/conversations/{conv_id}/plan/propose", headers=h1)
+            prop_res = client.post(f"/api/chat/conversations/{conv_id}/plan/propose", headers=h2)
             assert prop_res.status_code == 200, prop_res.text
             proposal_id = prop_res.json()["proposal"]["proposal_id"]
 
@@ -261,6 +265,18 @@ def test_chat_plan_agent_full_lifecycle():
             assert v2.status_code == 200
             assert v2.json()["agent_message"] is not None
             assert v2.json()["readiness"]["quorum_met"] is True
+
+            assert client.post(f"/api/chat/conversations/{conv_id}/plan/finalize", headers=h2).status_code == 403
+            itinerary_id = snap1["active_itinerary"]["itinerary_id"]
+            assert client.post(f"/api/voting/itineraries/{itinerary_id}/approve", headers=h2).status_code == 403
+            member_finish = client.post(
+                f"/api/chat/conversations/{conv_id}/messages",
+                headers=h2,
+                json={"body": "@copilot finish the vote"},
+            )
+            assert member_finish.status_code == 201
+            assert member_finish.json()["plan_action"] is None
+            assert "Only the trip organizer can finish the vote" in member_finish.json()["agent_message"]["body"]
 
             fin_ok = client.post(f"/api/chat/conversations/{conv_id}/plan/finalize", headers=h1)
             assert fin_ok.status_code == 200, fin_ok.text
@@ -522,6 +538,11 @@ def test_standalone_group_chat_delhi_plan_date_budget_and_cost():
             assert trip_id is not None
             created_trips.append(int(trip_id))
             assert "Delhi" in d1["agent_message"]["body"]
+            trip_chat = client.get(f"/api/chat/trip/{trip_id}", headers=h1)
+            assert trip_chat.status_code == 200, trip_chat.text
+            assert trip_chat.json()["conversation_id"] == conv_id
+            chats = client.get("/api/chat/conversations", headers=h1).json()["conversations"]
+            assert [chat["conversation_id"] for chat in chats if chat["trip_id"] == trip_id] == [conv_id]
 
             # 2) Follow-up without @copilot: "VIA PLANE , ONLY 1 MEMBER IN GROUP"
             m2 = client.post(

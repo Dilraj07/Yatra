@@ -165,10 +165,10 @@ def _route_by_rules(text: str) -> str:
 
     if weather.is_weather_question(text) and has(r"\?|weather|forecast|\bpack\b|\bwear\b|\brain|\bcold\b|\bhot\b"):
         return "WEATHER"
+    if has(r"\b(?:finali[sz]e|confirm|lock|finish)\b.*\b(?:plan|approval|vote)\b"):
+        return "FINALIZE_APPROVAL"
     if has(r"\b(?:send|put|submit)\b.*\b(?:approval|vote)\b|\bgroup approval\b|\bstart (?:the |a )?vot|\bpropose (?:the |this |our )?plan\b|\bvote on (?:the |this )?plan\b"):
         return "START_APPROVAL"
-    if has(r"\b(?:finali[sz]e|confirm|lock)\b.*\b(?:plan|approval)\b"):
-        return "FINALIZE_APPROVAL"
     if has(r"\b(?:approve|accept|reject|decline)\b.*\b(?:plan|it|this)\b") or has(r"^(?:@\w+\s+)?(?:i |yes,? )?(?:approve|accept|reject|decline)\W*$"):
         return "CAST_VOTE"
     if has(r"\b(?:release|cancel|let go of)\b.*\b(?:tickets?|holds?|seats?)\b"):
@@ -232,6 +232,13 @@ def _route(text: str, snapshot: dict[str, Any], history: str) -> dict[str, Any]:
         "shift_minutes": None, "seats": None, "transport_mode": None, "choice": None,
     }
     lower = text.lower()
+    if rules in ("START_APPROVAL", "FINALIZE_APPROVAL"):
+        route["intent"] = rules
+    elif rules == "DRAFT_PLAN" and re.search(
+        r"\b(?:plan|draft|create|make|build)\s+(?:(?:a|an|the|our|my|us)\s+)?[^.!?\n]*\b(?:trip|itinerary|plan)\b|\bplan\s+(?:a visit|for us)\b",
+        lower,
+    ):
+        route["intent"] = "DRAFT_PLAN"
     # Voting and locking in a plan act in someone's name, so the message itself has to say so.
     if route["intent"] == "CAST_VOTE" and not re.search(r"\b(?:approv\w*|accept\w*|agree\w*|yes|reject\w*|declin\w*|no|abstain|vote)\b", lower):
         route["intent"] = "OTHER"
@@ -679,6 +686,8 @@ def _do_reschedule(turn: _Turn, route: dict[str, Any]) -> dict[str, Any]:
 
 
 def _do_finalize(turn: _Turn) -> dict[str, Any]:
+    if int(turn.snapshot["trip"]["organizer_id"]) != turn.user_id:
+        raise DomainError("Only the trip organizer can finish the vote.", status_code=403)
     r = turn.snapshot["readiness"]
     if not r["quorum_met"]:
         return turn.reply(f"**Not Ready to Confirm**\n- Approvals: {r['approve_count']} of {r['required_votes']} needed\n- Next: {r['next_step']}")
@@ -836,6 +845,11 @@ def respond_to_plan_action(
 
     member = chat_repo.get_member(conv_id, actor_user_id)
     chat_permission_service.require_membership(member)
+
+    if action["action_type"] == "FINALIZE_APPROVAL":
+        trip = trip_repo.get_trip_detail(int(action["trip_id"]))["trip"]
+        if int(trip["organizer_id"]) != actor_user_id:
+            raise DomainError("Only the trip organizer can finish the vote.", status_code=403)
 
     is_privileged = chat_permission_service.get_role_rank(member.get("role")) >= chat_permission_service.ROLE_RANK["MODERATOR"]
     is_requester = action.get("requested_by_user_id") and int(action["requested_by_user_id"]) == int(actor_user_id)
@@ -1138,6 +1152,8 @@ def finalize_plan_in_chat(
 
     trip_id = int(conv["trip_id"])
     snapshot = itinerary_repo.get_trip_plan_snapshot(trip_id)
+    if int(snapshot["trip"]["organizer_id"]) != actor_user_id:
+        raise DomainError("Only the trip organizer can finish the vote.", status_code=403)
     target_itin_id = itinerary_id or (snapshot.get("active_itinerary") or {}).get("itinerary_id")
     if not target_itin_id:
         raise NotFoundError("No itinerary found for this trip.")
@@ -1146,7 +1162,9 @@ def finalize_plan_in_chat(
     if not r.get("quorum_met"):
         raise ConflictError(f"{r.get('approve_count', 0)} of the {r.get('required_votes', 1)} approvals needed are in. {r.get('next_step', '')}")
 
-    approved = voting_repo.approve_itinerary(int(target_itin_id))
+    approved = voting_repo.approve_itinerary(int(target_itin_id), actor_user_id, trip_id=trip_id)
+    if not approved:
+        raise NotFoundError("Itinerary not found for this trip.")
     audit = chat_task_repo.create_agent_audit(
         conversation_id=conversation_id,
         trigger_message_id=None,

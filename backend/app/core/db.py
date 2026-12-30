@@ -55,6 +55,7 @@ def ensure_chat_schema() -> None:
         "005_chat_email_invitations.sql",
         "006_booking_saga_history.sql",
         "007_demo_integrity.sql",
+        "008_unify_trip_chat.sql",
     ):
         sql_path = _MIGRATIONS_DIR / filename
         if not sql_path.exists():

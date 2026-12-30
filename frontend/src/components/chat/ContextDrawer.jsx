@@ -356,7 +356,9 @@ export default function ContextDrawer({
               const heldLegIds = new Set(
                 holds.filter((h) => h.state === 'HELD' || h.state === 'CONFIRMED').map((h) => Number(h.leg_id))
               );
-              const pendingActions = planActions.filter((a) => a.status === 'PENDING_CONFIRMATION');
+              const pendingActions = planActions.filter((a) =>
+                a.status === 'PENDING_CONFIRMATION' && (a.action_type !== 'FINALIZE_APPROVAL' || onFinalizePlan)
+              );
 
               async function sendPrompt(text) {
                 if (!text.trim() || !onSendCopilotPrompt) return;
@@ -609,7 +611,7 @@ export default function ContextDrawer({
                                 <ThumbsDown className="w-3 h-3" />
                                 <span>Reject</span>
                               </button>
-                              {r.quorum_met && (
+                              {r.quorum_met && onFinalizePlan && (
                                 <button
                                   type="button"
                                   onClick={() => onFinalizePlan?.(itin.itinerary_id)}
@@ -919,7 +921,7 @@ export default function ContextDrawer({
                       </p>
                     )}
                   </div>
-                  {canManageMembers && conversation.kind === 'GROUP' && (
+                  {canManageMembers && conversation.kind !== 'DIRECT' && (
                     <button
                       type="button"
                       onClick={() => setEditingGroup(true)}
@@ -1035,7 +1037,7 @@ export default function ContextDrawer({
                 })}
               </div>
 
-              {conversation.kind === 'GROUP' && myMembership && myMembership.role !== 'OWNER' && (
+              {conversation.kind !== 'DIRECT' && myMembership && myMembership.role !== 'OWNER' && (
                 <button
                   type="button"
                   onClick={() => handleRemoveMember(myMembership.user_id)}

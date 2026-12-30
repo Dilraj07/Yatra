@@ -640,7 +640,7 @@ export default function ChatWindow({
                                 {statusLabel(pa.status)}
                               </span>
                             </div>
-                            {isPending && (
+                            {isPending && (pa.action_type !== 'FINALIZE_APPROVAL' || onFinalizePlan) && (
                               <div className="flex items-center gap-1.5">
                                 <button
                                   type="button"
@@ -738,7 +738,7 @@ export default function ChatWindow({
                                     <ThumbsDown className="w-3 h-3" />
                                     <span>{myVote === 'REJECT' ? 'Rejected' : 'Reject'}</span>
                                   </button>
-                                  {enough && (
+                                  {enough && onFinalizePlan && (
                                     <button
                                       type="button"
                                       onClick={() => onFinalizePlan?.(meta.itinerary_id)}

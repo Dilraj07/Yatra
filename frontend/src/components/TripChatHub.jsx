@@ -62,6 +62,7 @@ export default function TripChatHub({
   const [newTaskTrigger, setNewTaskTrigger] = useState(0);
   const [focusedTaskId, setFocusedTaskId] = useState(null);
   const [planSnapshot, setPlanSnapshot] = useState(null);
+  const canFinalizePlan = Number(currentUserId) === Number(planSnapshot?.trip?.organizer_id);
   const [planActions, setPlanActions] = useState([]);
   const [busyPlanActionId, setBusyPlanActionId] = useState(null);
   const [showNewModal, setShowNewModal] = useState(false);
@@ -926,7 +927,7 @@ export default function TripChatHub({
             onRespondPlanAction={handleRespondPlanAction}
             onProposePlan={handleProposePlan}
             onVotePlan={handleVotePlan}
-            onFinalizePlan={handleFinalizePlan}
+            onFinalizePlan={canFinalizePlan ? handleFinalizePlan : undefined}
             onPayPlan={handlePayAndBookPlan}
           />
         </div>
@@ -974,7 +975,7 @@ export default function TripChatHub({
               onRespondPlanAction={handleRespondPlanAction}
               onProposePlan={handleProposePlan}
               onVotePlan={handleVotePlan}
-              onFinalizePlan={handleFinalizePlan}
+              onFinalizePlan={canFinalizePlan ? handleFinalizePlan : undefined}
               onPayPlan={handlePayAndBookPlan}
               onError={showError}
               onSuccessNotice={showNotice}
@@ -1034,7 +1035,7 @@ export default function TripChatHub({
               onRespondPlanAction={handleRespondPlanAction}
               onProposePlan={handleProposePlan}
               onVotePlan={handleVotePlan}
-              onFinalizePlan={handleFinalizePlan}
+              onFinalizePlan={canFinalizePlan ? handleFinalizePlan : undefined}
               onPayPlan={handlePayAndBookPlan}
               onError={showError}
               onSuccessNotice={showNotice}

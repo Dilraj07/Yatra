@@ -20,8 +20,8 @@ def cast_vote(proposal_id: int, acting_user_id: int, payload: VoteCast) -> dict[
     return voting_repo.upsert_vote(proposal_id, acting_user_id, payload.choice)
 
 
-def approve_itinerary(itinerary_id: int) -> dict[str, Any]:
-    itin = voting_repo.approve_itinerary(itinerary_id)
+def approve_itinerary(itinerary_id: int, actor_user_id: int) -> dict[str, Any]:
+    itin = voting_repo.approve_itinerary(itinerary_id, actor_user_id)
     if not itin:
         raise NotFoundError(f"Itinerary {itinerary_id} not found")
     return itin

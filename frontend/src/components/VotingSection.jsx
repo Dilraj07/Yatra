@@ -12,6 +12,7 @@ export default function VotingSection({
   const [busy, setBusy] = useState(false);
   const members = tripDetail?.members || [];
   const cancelled = tripDetail?.trip?.status === 'CANCELLED';
+  const isOrganizer = Number(currentUser?.user_id) === Number(tripDetail?.trip?.organizer_id);
 
   async function run(path, body, message) {
     setBusy(true);
@@ -115,14 +116,17 @@ export default function VotingSection({
                     >
                       <X className="w-4 h-4" /> {mine === 'REJECT' ? 'You rejected' : 'Reject'}
                     </button>
-                    <button
+                    {isOrganizer && <button
                       type="button"
                       disabled={busy || !prop.quorum_met}
                       onClick={() => run(`/api/voting/itineraries/${prop.itinerary_id}/approve`, null, 'The plan is approved. It can now be paid for.')}
                       className="btn-primary text-sm py-2 px-4 sm:ml-auto"
                     >
                       Finish vote
-                    </button>
+                    </button>}
+                    {!isOrganizer && prop.quorum_met && (
+                      <p className="w-full text-xs text-ink/65">The organizer can now finish the vote.</p>
+                    )}
                     {!prop.quorum_met && (
                       <p className="w-full text-xs text-ink/65">{missing} more {missing === 1 ? 'approval is' : 'approvals are'} needed before the vote can be finished.</p>
                     )}

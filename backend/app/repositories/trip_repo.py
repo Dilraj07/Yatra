@@ -330,8 +330,15 @@ def ensure_trip_for_conversation(conversation: dict[str, Any], actor_user_id: in
                     "SELECT %s, user_id, %s, 25000.00, home_city FROM app_user WHERE user_id = %s ON CONFLICT DO NOTHING",
                     (trip_id, t_role, uid),
                 )
+            # The trip trigger makes a default chat. Use the group that initiated
+            # this trip as its canonical chat before either row becomes visible.
             cur.execute(
-                "UPDATE chat_conversation SET trip_id = %s, updated_at = NOW() WHERE conversation_id = %s",
+                "DELETE FROM chat_conversation WHERE trip_id = %s AND kind = 'TRIP_GROUP'",
+                (trip_id,),
+            )
+            cur.execute(
+                "UPDATE chat_conversation SET trip_id = %s, kind = 'TRIP_GROUP', updated_at = NOW() "
+                "WHERE conversation_id = %s",
                 (trip_id, conv_id),
             )
             conn.commit()

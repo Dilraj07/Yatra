@@ -33,5 +33,5 @@ def cast_vote(proposal_id: int, payload: VoteCast, current_user: dict = Depends(
 
 @router.post("/itineraries/{itinerary_id}/approve")
 def approve_itinerary(itinerary_id: int, user: dict = Depends(get_current_user)):
-    trip_service.require_itinerary_member(itinerary_id, user)
-    return voting_service.approve_itinerary(itinerary_id)
+    user_id = trip_service.require_itinerary_member(itinerary_id, user)
+    return voting_service.approve_itinerary(itinerary_id, user_id)

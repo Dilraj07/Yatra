@@ -105,10 +105,10 @@ export default function ConversationSidebar({
               >
                 <div
                   className={`w-9 h-9 rounded-full shrink-0 flex items-center justify-center text-xs font-bold border border-hairline ${
-                    conv.kind === 'GROUP' ? 'bg-block-lime text-black' : 'bg-surface-soft text-black'
+                    conv.kind !== 'DIRECT' ? 'bg-block-lime text-black' : 'bg-surface-soft text-black'
                   }`}
                 >
-                  {conv.kind === 'GROUP' ? <Users className="w-4 h-4" /> : getInitials(title)}
+                  {conv.kind !== 'DIRECT' ? <Users className="w-4 h-4" /> : getInitials(title)}
                 </div>
 
                 <div className="flex-1 min-w-0">

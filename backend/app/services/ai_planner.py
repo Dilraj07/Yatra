@@ -329,14 +329,16 @@ def _decide_dates(req: dict[str, Any], ctx: dict[str, Any], user_id: int, notes:
     wanted, days = req.get("start_date"), req.get("days")
 
     if wanted and not start <= wanted <= end:
-        if not is_organizer:
-            raise DomainError(
-                f"{fmt_day(wanted)} is outside the trip ({fmt_day(start)} to {fmt_day(end)}). Only the organizer can move the dates."
-            )
-        new_end = wanted + timedelta(days=(days or length) - 1)
-        check_trip_dates(wanted, new_end)
-        notes.append(f"Trip dates moved to {fmt_day(wanted)} - {fmt_day(new_end)}.")
-        return wanted, new_end, {"start_date": wanted, "end_date": new_end}
+        if is_organizer:
+            new_end = wanted + timedelta(days=(days or length) - 1)
+            check_trip_dates(wanted, new_end)
+            notes.append(f"Trip dates moved to {fmt_day(wanted)} - {fmt_day(new_end)}.")
+            return wanted, new_end, {"start_date": wanted, "end_date": new_end}
+        notes.append(
+            f"{fmt_day(wanted)} is outside the trip dates. This draft uses the existing dates "
+            f"({fmt_day(start)} to {fmt_day(end)}). The organizer can change them."
+        )
+        wanted = None
     if end < ist_today():
         raise DomainError("This trip's dates have passed. Change the dates first, or name a new date.")
 
@@ -929,6 +931,8 @@ def draft_itinerary_with_self_correction(
         if int(ctx["trip"]["organizer_id"]) == int(user_id):
             trip_repo.update_trip(trip_id, {"group_budget_inr": budget})
             notes.append(f"Group budget set to INR {budget:,.0f}.")
+        else:
+            notes.append(f"Used INR {budget:,.0f} as the draft target. The group budget stays as set by the organizer.")
     mode, transport = _choose_transport(req, ctx, destination, first_day, last_day, budget, trace)
     arrival = _arrival(transport, first_day)
     windows = _day_windows(first_day, last_day, arrival, bool(transport))

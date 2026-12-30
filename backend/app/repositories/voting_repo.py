@@ -115,13 +115,18 @@ def upsert_vote(proposal_id: int, user_id: int, choice: str) -> dict[str, Any]:
             return row
 
 
-def approve_itinerary(itinerary_id: int) -> dict[str, Any] | None:
+def approve_itinerary(itinerary_id: int, actor_user_id: int, *, trip_id: int | None = None) -> dict[str, Any] | None:
     """Mark a plan APPROVED. The deferred quorum trigger decides at COMMIT whether that is allowed."""
     with get_pg_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM itinerary WHERE itinerary_id = %s FOR UPDATE", (itinerary_id,))
             itin = cur.fetchone()
-            if not itin or itin["status"] == "APPROVED":
+            if not itin or (trip_id is not None and itin["trip_id"] != trip_id):
+                return None
+            trip = cur.execute("SELECT organizer_id FROM trip WHERE trip_id = %s", (itin["trip_id"],)).fetchone()
+            if trip["organizer_id"] != actor_user_id:
+                raise DomainError("Only the trip organizer can finish the vote.", status_code=403)
+            if itin["status"] == "APPROVED":
                 return itin
             if itin["status"] == "CONFIRMED":
                 raise ConflictError("This plan is already booked.")
