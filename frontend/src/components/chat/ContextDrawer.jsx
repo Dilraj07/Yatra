@@ -2,7 +2,6 @@ import React, { useEffect, useState } from 'react';
 import {
   Bot,
   CalendarPlus,
-  Check,
   Copy,
   KeyRound,
   LogOut,
@@ -77,14 +76,13 @@ export default function ContextDrawer({
   const [groupTitle, setGroupTitle] = useState('');
   const [groupDesc, setGroupDesc] = useState('');
   const [addUserId, setAddUserId] = useState('');
-  const [copiedCode, setCopiedCode] = useState('');
+  const [creatingInvite, setCreatingInvite] = useState(false);
   const [inviteEmail, setInviteEmail] = useState('');
   const [sendingInvite, setSendingInvite] = useState(false);
   const [canEmailInvites, setCanEmailInvites] = useState(false);
   useEffect(() => {
     apiRequest('/api/health').then((h) => setCanEmailInvites(Boolean(h.email_invites_configured))).catch(() => {});
   }, []);
-  const inviteLink = (code) => `${window.location.origin}/?invite=${encodeURIComponent(code)}`;
   const [summarizing, setSummarizing] = useState(false);
   const [planPrompt, setPlanPrompt] = useState('');
   const [planBusy, setPlanBusy] = useState(false);
@@ -252,22 +250,29 @@ export default function ContextDrawer({
     }
   }
 
+  async function copyInviteCode(code) {
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(code);
+      onSuccessNotice?.('Invite code copied to clipboard.');
+    } catch {
+      onError?.('Could not copy the invite code. You can select and copy it from the invite list.');
+    }
+  }
+
   async function handleGenerateInviteCode() {
+    setCreatingInvite(true);
     try {
       const res = await chatApi.createInvitation(conversation.conversation_id, {
         role: 'MEMBER',
         max_uses: 10,
       });
-      const code = res?.invitation?.invite_code;
+      await copyInviteCode(res.invitation.invite_code);
       await onRefreshInvitations();
-      if (code) {
-        await navigator.clipboard.writeText(inviteLink(code));
-        setCopiedCode(code);
-        setTimeout(() => setCopiedCode(''), 2000);
-      }
-      onSuccessNotice?.('Invite link copied.');
     } catch (err) {
       onError?.(err.message);
+    } finally {
+      setCreatingInvite(false);
     }
   }
 
@@ -1099,19 +1104,11 @@ export default function ContextDrawer({
                 <button
                   type="button"
                   onClick={handleGenerateInviteCode}
-                  className="w-full py-1.5 rounded-pill border border-hairline bg-white hover:bg-hairline text-xs font-semibold flex items-center justify-center gap-1.5"
+                  disabled={creatingInvite}
+                  className="w-full py-1.5 rounded-pill border border-hairline bg-white hover:bg-hairline text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
                 >
-                  {copiedCode ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-emerald-600" />
-                      <span>Link copied</span>
-                    </>
-                  ) : (
-                    <>
-                      <KeyRound className="w-3.5 h-3.5" />
-                      <span>Create &amp; copy invite link</span>
-                    </>
-                  )}
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span>{creatingInvite ? 'Creating invite code…' : 'Create & copy invite code'}</span>
                 </button>
 
                 {groupInvitations.filter((i) => i.status === 'PENDING').length > 0 && (
@@ -1128,16 +1125,10 @@ export default function ContextDrawer({
                           <div className="flex items-center gap-2">
                             <button
                               type="button"
-                              onClick={async () => {
-                                try {
-                                  await navigator.clipboard.writeText(inviteLink(inv.invite_code));
-                                  onSuccessNotice?.('Invite link copied.');
-                                } catch (err) {
-                                  onError?.(err.message || 'Could not copy the invite link.');
-                                }
-                              }}
+                              onClick={() => copyInviteCode(inv.invite_code)}
                               className="text-black/60 hover:text-black"
-                              title="Copy invite link"
+                              aria-label="Copy invite code"
+                              title="Copy invite code"
                             >
                               <Copy className="w-3 h-3" />
                             </button>

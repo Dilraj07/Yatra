@@ -132,8 +132,26 @@ def create_group_conversation(
     agent_enabled: bool = True,
     agent_mode: str = "ACTIVE",
 ) -> dict[str, Any]:
+    participants = sorted({creator_id, *(member_ids or [])})
     with get_pg_conn() as conn:
         with conn.cursor() as cur:
+            if trip_id is not None:
+                cur.execute(
+                    """
+                    SELECT c.*
+                    FROM chat_conversation c
+                    WHERE c.trip_id = %s AND c.kind = 'TRIP_GROUP'
+                      AND lower(btrim(c.title)) = lower(btrim(%s))
+                      AND ARRAY(
+                          SELECT user_id FROM chat_member
+                          WHERE conversation_id = c.conversation_id ORDER BY user_id
+                      ) = %s::bigint[]
+                    """,
+                    (trip_id, title, participants),
+                )
+                existing = cur.fetchone()
+                if existing:
+                    return existing
             cur.execute(
                 """
                 INSERT INTO chat_conversation
@@ -153,7 +171,7 @@ def create_group_conversation(
                 """,
                 (cid, creator_id),
             )
-            for uid in set(member_ids or []):
+            for uid in participants:
                 if int(uid) != int(creator_id):
                     cur.execute(
                         "INSERT INTO chat_member (conversation_id, user_id, role) VALUES (%s, %s, 'MEMBER') ON CONFLICT DO NOTHING",

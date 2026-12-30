@@ -16,7 +16,17 @@ BEGIN
           AND companion.agent_enabled AND companion.agent_mode = 'ACTIVE'
           AND companion.retention_days = 365
           AND original.kind = 'GROUP'
-          AND original.conversation_id < companion.conversation_id
+          AND (
+              original.conversation_id < companion.conversation_id
+              OR (
+                  lower(btrim(original.title)) = lower(btrim(companion.title))
+                  AND EXISTS (
+                      SELECT 1 FROM chat_message receipt
+                      WHERE receipt.conversation_id = companion.conversation_id
+                        AND receipt.agent_metadata_json->>'classification' = 'PAYMENT_CONFIRMED'
+                  )
+              )
+          )
           AND NOT EXISTS (
               SELECT 1 FROM chat_conversation other
               WHERE other.trip_id = companion.trip_id

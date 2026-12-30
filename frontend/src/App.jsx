@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
-import { LogOut, RefreshCw, User, Compass, ChevronDown, MessageSquare, MapPin, Ticket, Wallet, Vote, Plane, CreditCard, ScrollText } from 'lucide-react';
+import { LogOut, RefreshCw, User, Compass, ChevronDown, MessageSquare, MapPin, Wallet, Vote, Plane, CreditCard, ScrollText } from 'lucide-react';
 import { useAuth, useUser, useClerk, UserButton } from '@clerk/react';
 import { apiRequest, clearAuthSession, getAuthSource, getStoredUser, clerkSync, SHOW_QUICK_LOGIN } from './api/client';
 import AuthModal from './components/AuthModal';
@@ -9,7 +9,6 @@ import TripsSection from './components/TripsSection';
 import PlannerSection from './components/PlannerSection';
 import VotingSection from './components/VotingSection';
 import ExpensesSection from './components/ExpensesSection';
-import OperatorSection from './components/OperatorSection';
 import LiveRadarSection from './components/LiveRadarSection';
 import SagaSection from './components/SagaSection';
 import SlotManager from './components/SlotManager';
@@ -22,7 +21,6 @@ const WORKSPACE_TABS = [
   { id: 'trips', label: 'Trips', icon: Compass },
   { id: 'itinerary', label: 'Itinerary', icon: MapPin },
   { id: 'radar', label: 'Flights & Stays', icon: Plane },
-  { id: 'tickets', label: 'Entry tickets', icon: Ticket },
   { id: 'voting', label: 'Approvals', icon: Vote },
   { id: 'payments', label: 'Bookings & Pay', icon: CreditCard },
   { id: 'expenses', label: 'Expenses', icon: Wallet },
@@ -593,21 +591,6 @@ function AppCore({ hasClerk = true, clerkState }) {
               groupedOverview={groupedOverview}
               itineraries={itineraries}
               currentUser={user}
-              onSelectTrip={setActiveTripId}
-              onRefresh={refreshAll}
-              notify={notify}
-            />
-          )}
-          {selectedData && activeTab === 'tickets' && (
-            <OperatorSection
-              activeTripId={activeTripId}
-              tripDetail={tripDetail}
-              trips={trips}
-              itineraries={itineraries}
-              groupedOverview={groupedOverview}
-              slots={slots}
-              holds={holds}
-              onOpenBookings={() => setActiveTab('payments')}
               onSelectTrip={setActiveTripId}
               onRefresh={refreshAll}
               notify={notify}

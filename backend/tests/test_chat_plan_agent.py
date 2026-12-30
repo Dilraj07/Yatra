@@ -5,6 +5,7 @@ import psycopg
 from fastapi.testclient import TestClient
 
 from app.core.config import settings
+from app.core.db import _MIGRATIONS_DIR
 from app.main import app
 
 
@@ -584,6 +585,62 @@ def test_standalone_group_chat_delhi_plan_date_budget_and_cost():
             assert "Not Started" not in d4["agent_message"]["body"]
     finally:
         _cleanup(created_trips, created_convs)
+
+
+def test_payment_chat_repair_keeps_the_group_when_trip_chat_was_created_first():
+    trip_ids: list[int] = []
+    try:
+        with TestClient(app) as client:
+            organizer = _login(client, "dilraj@yatra.local")
+            member = _login(client, "arya@yatra.local")
+            h1, h2 = _headers(organizer["token"]), _headers(member["token"])
+            title = "Existing trip with a payment-only companion"
+            trip_id, companion_id = _create_two_member_trip(client, h1, member, title)
+            trip_ids.append(trip_id)
+            result = client.post(
+                "/api/chat/conversations",
+                headers=h1,
+                json={"kind": "GROUP", "title": title, "trip_id": trip_id, "member_ids": [member["user"]["user_id"]]},
+            )
+            assert result.status_code == 201, result.text
+            assert result.json()["conversation"]["conversation_id"] == companion_id
+
+            with psycopg.connect(settings.database_url) as conn:
+                original_id = conn.execute(
+                    "INSERT INTO chat_conversation (trip_id, kind, title, created_by) "
+                    "VALUES (%s, 'GROUP', %s, %s) RETURNING conversation_id",
+                    (trip_id, title, organizer["user"]["user_id"]),
+                ).fetchone()[0]
+                conn.execute(
+                    "INSERT INTO chat_member (conversation_id, user_id, role) "
+                    "SELECT %s, user_id, role FROM chat_member WHERE conversation_id = %s",
+                    (original_id, companion_id),
+                )
+                conn.execute(
+                    "INSERT INTO chat_message (conversation_id, sender_name, sender_type, message_type, body, agent_metadata_json) "
+                    "VALUES (%s, 'Yatra Copilot', 'AGENT', 'PLAN_SUMMARY', 'Share paid', "
+                    "jsonb_build_object('classification', 'PAYMENT_CONFIRMED'))",
+                    (companion_id,),
+                )
+                conn.execute(
+                    "INSERT INTO chat_message (conversation_id, sender_id, sender_name, sender_type, message_type, body) "
+                    "VALUES (%s, %s, 'Dilraj', 'USER', 'TEXT', 'Our plans are here')",
+                    (original_id, organizer["user"]["user_id"]),
+                )
+                migration = (_MIGRATIONS_DIR / "008_unify_trip_chat.sql").read_text(encoding="utf-8")
+                conn.execute(migration)
+                conn.execute(migration)
+
+            for headers in (h1, h2):
+                conv = client.get(f"/api/chat/trip/{trip_id}", headers=headers).json()
+                assert conv["conversation_id"] == original_id
+                result = client.get(f"/api/chat/conversations/{original_id}/messages", headers=headers)
+                assert result.status_code == 200, result.text
+                assert {msg["body"] for msg in result.json()["messages"]} == {"Our plans are here", "Share paid"}
+                chats = client.get("/api/chat/conversations", headers=headers).json()["conversations"]
+                assert [chat["conversation_id"] for chat in chats if chat["trip_id"] == trip_id] == [original_id]
+    finally:
+        _cleanup(trip_ids, [])
 
 
 def test_planner_add_request_extends_the_latest_plan():
