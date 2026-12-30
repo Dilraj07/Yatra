@@ -120,6 +120,10 @@ export default function ChatComposer({
     if (!trimmed && attachments.length === 0) return;
 
     setSending(true);
+    setText('');
+    setMentionedIds([]);
+    setAttachments([]);
+    setMentionQuery(null);
     setUploadError('');
     if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
     if (isTypingRef.current) {
@@ -136,12 +140,11 @@ export default function ChatComposer({
         attachments,
         message_type: attachments.length > 0 && !trimmed ? 'ATTACHMENT' : 'TEXT',
       });
-      setText('');
-      setMentionedIds([]);
-      setAttachments([]);
-      setMentionQuery(null);
       onClearReply?.();
     } catch (err) {
+      setText((current) => current ? [text, current].filter(Boolean).join('\n') : text);
+      setMentionedIds((current) => [...new Set([...mentionedIds, ...current])]);
+      setAttachments(attachments);
       setUploadError(err.message || 'Failed to send message.');
     } finally {
       setSending(false);
@@ -149,7 +152,7 @@ export default function ChatComposer({
   }
 
   function handleKeyDown(e) {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       handleSubmit();
     }
@@ -246,7 +249,7 @@ export default function ChatComposer({
         <button
           type="button"
           onClick={() => fileInputRef.current?.click()}
-          disabled={uploading}
+          disabled={uploading || sending}
           title="Attach file or image"
           className="p-2 rounded-full border border-hairline bg-surface-soft hover:bg-hairline text-black/70 hover:text-black shrink-0"
         >

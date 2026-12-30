@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Calendar, Lock, Plus, RefreshCw, Sparkles } from 'lucide-react';
 import { chatApi, getActiveChatUser, getChatAuthToken } from '../api/chatApi';
 import { openRazorpayCheckout } from '../api/payment';
@@ -74,6 +75,9 @@ export default function TripChatHub({
   const [summarizingTop, setSummarizingTop] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [noticeMsg, setNoticeMsg] = useState('');
+  const noticeTimeoutRef = useRef(null);
+
+  useEffect(() => () => clearTimeout(noticeTimeoutRef.current), []);
 
   // Refs keep live callback identity stable so realtime socket never loops/reconnects
   const liveClientRef = useRef(null);
@@ -104,8 +108,9 @@ export default function TripChatHub({
   }
 
   function showNotice(msg) {
+    clearTimeout(noticeTimeoutRef.current);
     setNoticeMsg(msg);
-    setTimeout(() => setNoticeMsg(''), 4500);
+    noticeTimeoutRef.current = setTimeout(() => setNoticeMsg(''), 2500);
   }
 
   const loadBootstrap = useCallback(async (preferredConvId = null) => {
@@ -837,7 +842,16 @@ export default function TripChatHub({
         </div>
       )}
 
-      {(errorMsg || noticeMsg || realtimeStatus === 'reconnecting') && (
+      {noticeMsg && createPortal(
+        <div role="status" className="pointer-events-none fixed inset-x-4 top-5 z-[60] flex justify-center">
+          <div className="px-4 py-2 text-sm font-semibold bg-block-lime border border-hairline text-black rounded-xl shadow-lg text-center">
+            {noticeMsg}
+          </div>
+        </div>,
+        document.body,
+      )}
+
+      {(errorMsg || realtimeStatus === 'reconnecting') && (
         <div className="flex flex-wrap items-center justify-between gap-2">
           {errorMsg && (
             <div className="flex-1 px-3 py-2 text-xs font-medium bg-red-50 border border-red-200 text-red-700 rounded-xl flex items-center justify-between">
@@ -849,11 +863,6 @@ export default function TripChatHub({
               >
                 Dismiss
               </button>
-            </div>
-          )}
-          {noticeMsg && !errorMsg && (
-            <div className="px-3 py-1.5 text-xs font-semibold bg-block-lime border border-hairline text-black rounded-xl">
-              {noticeMsg}
             </div>
           )}
           {realtimeStatus === 'reconnecting' && (
